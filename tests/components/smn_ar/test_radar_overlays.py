@@ -1,15 +1,25 @@
-"""The radar camera's overlays: aviso zones and town names."""
+"""The radar camera: aviso zones, town names and forecast frames."""
 from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 
 from PIL import Image
 
+from custom_components.smn_ar.nowcast import Motion
 from custom_components.smn_ar.radar import (
+    RADAR_FORECAST_MINUTES,
+    RADAR_FORECAST_STEP_MINUTES,
     RADAR_TILE_GRID,
     RADAR_TILE_SIZE,
     RADAR_ZOOM,
+    RadarFrame,
+    RadarLayers,
     _deg2tile,
+    _duration,
     alert_polygons_layer,
+    forecast_confidence,
     place_labels_layer,
+    render_radar_frames,
 )
 
 LAT, LON = -31.48, -64.27
@@ -51,3 +61,52 @@ def test_town_names_stay_off_the_panels() -> None:
 def test_everything_reserved_no_names() -> None:
     reserved = Image.new("L", (SIZE, SIZE), 255)
     assert place_labels_layer(SIZE, *CENTER, reserved=reserved) is None
+
+
+# Forecast frames.
+
+LATEST = datetime(2026, 11, 14, 9, 0, tzinfo=timezone.utc)
+PAD = 64  # map pixels, a whole number of infrared ones (8)
+FORECAST_FRAMES = RADAR_FORECAST_MINUTES // RADAR_FORECAST_STEP_MINUTES
+
+
+def _layers() -> RadarLayers:
+    """Three observed frames; a storm (saturated red) in the infrared's top-left corner."""
+    ir_size = SIZE // 8
+    padded = Image.new("RGBA", (ir_size + 2 * PAD // 8,) * 2, (200, 200, 200, 255))
+    padded.paste((255, 0, 0, 255), (PAD // 8, PAD // 8, PAD // 8 + 20, PAD // 8 + 20))
+    inner = padded.crop((PAD // 8, PAD // 8, PAD // 8 + ir_size, PAD // 8 + ir_size))
+    return RadarLayers(
+        *CENTER,
+        basemap=Image.new("RGBA", (SIZE, SIZE), (240, 240, 240, 255)),
+        frames=[RadarFrame(LATEST - timedelta(minutes=10 * i), inner) for i in (2, 1, 0)],
+        latest_padded=padded,
+        pad=PAD,
+    )
+
+
+def test_forecast_frames_follow_the_observed_ones() -> None:
+    frames = render_radar_frames(
+        _layers(), LAT, LON, motion=Motion(speed_kmh=40, toward_deg=135, source="t"), now=LATEST
+    )
+    assert len(frames) == 3 + FORECAST_FRAMES
+    # The storm moved to the SE: its old corner is clear in the last forecast frame.
+    corner = (60, 60)
+    assert frames[2].getpixel(corner) != frames[-1].getpixel(corner)
+
+
+def test_no_motion_no_forecast() -> None:
+    assert len(render_radar_frames(_layers(), LAT, LON, now=LATEST)) == 3
+
+
+def test_confidence_drops_with_lead() -> None:
+    bars = [forecast_confidence(lead)[0] for lead in range(10, RADAR_FORECAST_MINUTES + 1, 10)]
+    assert bars == sorted(bars, reverse=True)
+    assert forecast_confidence(10) == (5, "alta")
+    assert forecast_confidence(RADAR_FORECAST_MINUTES) == (1, "baja")
+
+
+def test_duration() -> None:
+    assert _duration(25) == "25 min"
+    assert _duration(60) == "1 h"
+    assert _duration(115) == "1 h 55 min"

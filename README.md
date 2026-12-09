@@ -92,6 +92,16 @@ según lo fría que está su parte de arriba:
 | Rojo | Tormenta |
 | Violeta | Tormenta fuerte |
 
+El Radar sigue con hasta 2 horas de **pronóstico**. Toma la última imagen
+del satélite y mueve las nubes en la dirección y a la velocidad en que
+vienen avanzando. La barra de abajo separa lo observado (blanco) del
+pronóstico (amarillo, con una marca en "ahora"). En cada cuadro de
+pronóstico indica la confianza, que baja a medida que se mira más
+adelante: las tormentas también crecen o se deshacen, y eso no se puede
+prever moviendo la imagen. Comparado con lo que mostró el satélite
+después, en tormentas acertó la ubicación (a unos 20 km) muy bien en la
+primera media hora, razonablemente hasta 1 h y apenas a las 2 h.
+
 ## Tarjetas
 
 El pronóstico en palabras:

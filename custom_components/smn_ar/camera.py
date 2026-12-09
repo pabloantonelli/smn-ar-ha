@@ -334,6 +334,9 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
             )
             self._layers_fetched_at = time.monotonic()
         data = self.coordinator.data
+        # The forecast frames move the clouds like the next-rain nowcast
+        # does: its motion (radar, infrared, or the 700 hPa wind).
+        nowcast = self.coordinator.nowcast.data if self.coordinator.nowcast else None
         frames = await self.hass.async_add_executor_job(
             render_radar_frames,
             self._layers,
@@ -342,6 +345,7 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
             alerts,
             data.current_weather_data if data else None,
             data.hourly_forecast if data else None,
+            nowcast.motion if nowcast else None,
         )
         image = await self.hass.async_add_executor_job(encode_gif, frames)
         # The GIF is what a snapshot waits for; the MP4 follows on its own.
