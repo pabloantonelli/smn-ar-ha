@@ -95,7 +95,10 @@ según lo fría que está su parte de arriba:
 El Radar sigue con hasta 2 horas de **pronóstico**. Toma la última imagen
 del satélite y mueve las nubes en la dirección y a la velocidad en que
 vienen avanzando. La barra de abajo separa lo observado (blanco) del
-pronóstico (amarillo, con una marca en "ahora"). En cada cuadro de
+pronóstico (amarillo, con una marca en "ahora"), con la chance de lluvia
+de cada hora debajo; la hora del cuadro que se está viendo se resalta.
+Arriba van la temperatura, hacia dónde y a qué velocidad van las nubes, y
+el título de **Próxima lluvia o tormenta**. En cada cuadro de
 pronóstico indica la confianza, que baja a medida que se mira más
 adelante: las tormentas también crecen o se deshacen, y eso no se puede
 prever moviendo la imagen. Comparado con lo que mostró el satélite

@@ -406,7 +406,7 @@ def _draw_alert_caption(frame: Any, alerts: list[dict[str, Any]], bottom: int = 
         # Pillow's ImageFont.load_default() bitmap font lacks glyphs for
         # Spanish accents (á, é, í, ó, ú, ñ) — they render as tofu boxes.
         # DejaVuSans is bundled with this integration specifically for that.
-        font = ImageFont.truetype(_FONT_PATH, size=16)
+        font = ImageFont.truetype(_FONT_PATH, size=round(15 * frame.width / 768))
     except OSError:
         _LOGGER.warning("Bundled font not found at %s, falling back to default", _FONT_PATH)
         try:
@@ -415,7 +415,7 @@ def _draw_alert_caption(frame: Any, alerts: list[dict[str, Any]], bottom: int = 
             font = ImageFont.load_default()
 
     draw = ImageDraw.Draw(frame, "RGBA")
-    padding = 8
+    padding = round(8 * frame.width / 768)
     max_text_width = frame.width - 2 * padding
     lines = _wrap_text(caption, font, draw, max_text_width)
 
@@ -453,90 +453,73 @@ def _condition_label_es(weather: dict[str, Any] | None) -> str | None:
     return CONDITION_LABELS_ES.get(ha_condition)
 
 
-def _draw_forecast_panel(
+_TOWARD_ES = ("el norte", "el noreste", "el este", "el sureste", "el sur", "el suroeste", "el oeste", "el noroeste")
+
+
+def _draw_top_panel(
     frame: Any,
     current_weather: dict[str, Any] | None,
-    hourly_forecast: list[dict[str, Any]] | None,
+    headline: str | None,
+    motion: Any | None,
 ) -> int:
-    """Draw a top banner with current temp/condition and the next few periods; return its height.
+    """The top banner; its height.
 
-    current_weather / hourly_forecast are coordinator.data's own fields
-    (already fetched for the weather entity and sensors) — this just
-    burns a summary of the same data into the radar image so it's useful
-    as a single self-contained snapshot, e.g. attached to a chat message.
+    First row: the current temperature and sky, and where the clouds are
+    heading (an arrow, "nubes hacia el este · 33 km/h"). Second row: the
+    Próxima lluvia sensor's title. The hourly chance of rain is on the
+    timeline instead.
     """
-    from PIL import ImageDraw, ImageFont
+    from PIL import ImageDraw
 
-    if not current_weather and not hourly_forecast:
-        return 0
+    from .satellite import _load_font
 
-    try:
-        font_big = ImageFont.truetype(_FONT_PATH, size=22)
-        font_small = ImageFont.truetype(_FONT_PATH, size=15)
-    except OSError:
-        _LOGGER.warning("Bundled font not found at %s, falling back to default", _FONT_PATH)
-        try:
-            font_big = ImageFont.load_default(size=22)
-            font_small = ImageFont.load_default(size=15)
-        except TypeError:
-            font_big = font_small = ImageFont.load_default()
-
-    lines: list[str] = []
-
+    current = []
     temperature = (current_weather or {}).get("temperature")
-    condition_label = _condition_label_es((current_weather or {}).get("weather"))
     if temperature is not None:
-        header = f"{temperature:.0f}°C"
-        if condition_label:
-            header += f" · {condition_label}"
-        lines.append(header)
-    elif condition_label:
-        lines.append(condition_label)
-
-    now = datetime.now()
-    upcoming = []
-    for period in hourly_forecast or []:
-        period_dt = period.get("datetime")
-        if not period_dt:
-            continue
-        try:
-            parsed = datetime.fromisoformat(period_dt)
-        except ValueError:
-            continue
-        if parsed >= now:
-            upcoming.append((parsed, period))
-    upcoming.sort(key=lambda item: item[0])
-
-    forecast_parts = []
-    for parsed, period in upcoming[:4]:
-        temp = period.get("temperature")
-        rain_range = period.get("rain_prob_range") or []
-        rain = max(rain_range) if rain_range else None
-        part = parsed.strftime("%H:%M")
-        if temp is not None:
-            part += f" {temp:.0f}°"
-        if rain is not None:
-            part += f" {rain:.0f}% lluvia"
-        forecast_parts.append(part)
-    if forecast_parts:
-        lines.append("  ·  ".join(forecast_parts))
-
-    if not lines:
+        current.append(f"{temperature:.0f}°C")
+    condition_label = _condition_label_es((current_weather or {}).get("weather"))
+    if condition_label:
+        current.append(condition_label)
+    if not current and not headline and motion is None:
         return 0
 
     draw = ImageDraw.Draw(frame, "RGBA")
-    padding = 8
-    line_height_big = font_big.size + 4 if hasattr(font_big, "size") else 26
-    line_height_small = font_small.size + 4 if hasattr(font_small, "size") else 19
-    banner_height = line_height_big + (len(lines) - 1) * line_height_small + 2 * padding
+    width = frame.width
+    scale = width / 768
+    pad = round(8 * scale)
+    big = _load_font(round(20 * scale))
+    small = _load_font(round(15 * scale))
+    row1 = round(26 * scale)
+    row2 = round(20 * scale) if headline else 0
+    height = 2 * pad + row1 + (round(4 * scale) + row2 if headline else 0)
+    draw.rectangle([(0, 0), (width, height)], fill=(0, 0, 0, 255))
 
-    draw.rectangle([(0, 0), (frame.width, banner_height)], fill=(0, 0, 0, 170))
-    y = padding
-    for i, line in enumerate(lines):
-        font = font_big if i == 0 else font_small
-        draw.text((padding, y), line, font=font, fill=(255, 255, 255, 255))
-        y += line_height_big if i == 0 else line_height_small
-    return banner_height
+    def centered(text: str, font: Any, x: float, top: float, row: int, fill: tuple) -> None:
+        left, t, _, b = draw.textbbox((0, 0), text, font=font)
+        draw.text((x - left, top + (row - (b - t)) / 2 - t), text, font=font, fill=fill)
+
+    if current:
+        centered(" · ".join(current), big, pad, pad, row1, (255, 255, 255, 255))
+    if motion is not None:
+        sector = round(motion.toward_deg / 45) % 8
+        text = f"nubes hacia {_TOWARD_ES[sector]} · {motion.speed_kmh:.0f} km/h"
+        tw = draw.textlength(text, font=small)
+        centered(text, small, width - pad - tw, pad, row1, (255, 255, 255, 230))
+        # The arrow, pointing where they go.
+        r = row1 * 0.42
+        cx, cy = width - pad - tw - pad - r, pad + row1 / 2
+        dx, dy = math.sin(math.radians(motion.toward_deg)), -math.cos(math.radians(motion.toward_deg))
+        tip = (cx + dx * r, cy + dy * r)
+        tail = (cx - dx * r, cy - dy * r)
+        line_w = max(2, round(2.5 * scale))
+        draw.line([tail, tip], fill=_AMBER + (255,), width=line_w)
+        head = r * 0.7
+        for side in (-1, 1):
+            angle = math.atan2(dy, dx) + math.pi + side * 0.5
+            draw.line([tip, (tip[0] + head * math.cos(angle), tip[1] + head * math.sin(angle))], fill=_AMBER + (255,), width=line_w)
+    if headline:
+        centered(headline, small, pad, pad + row1 + round(4 * scale), row2, _AMBER + (255,))
+    return height
 
 
 async def _fetch_frame_paths(
@@ -757,13 +740,23 @@ def _timeline_height(size: int) -> int:
     return round(26 * scale) + round(22 * scale) + round(16 * scale) + 2 * round(8 * scale)
 
 
-def _draw_timeline(frame: Any, timeline: list[_TimelineFrame], index: int, now: datetime) -> None:
+def _draw_timeline(
+    frame: Any,
+    timeline: list[_TimelineFrame],
+    index: int,
+    now: datetime,
+    hourly_rain: dict[datetime, int] | None = None,
+) -> None:
     """The bottom bar: this frame's time and kind, and the scrubber.
 
     Observed frames are white dots on a solid line; forecast ones amber
     rings on a dashed line, after an "ahora" tick at the current time. A
     forecast frame says so in an amber tag, with how far ahead it is and
     the confidence as signal bars: fewer the farther ahead.
+
+    Under the line, each hour: from the current one on, with its chance
+    of rain (`hourly_rain`, by the hour's UTC start: the weather entity's
+    measured hourly odds). The hour the frame is in stands out.
     """
     from PIL import ImageDraw
 
@@ -846,9 +839,6 @@ def _draw_timeline(frame: Any, timeline: list[_TimelineFrame], index: int, now: 
     if first <= now <= last:
         nx = x_at(now)
         draw.line([(nx, line_y - round(10 * scale)), (nx, line_y + round(10 * scale))], fill=(255, 255, 255, 255), width=line_w)
-        label = "ahora"
-        lw = draw.textlength(label, font=small)
-        draw.text((nx - lw / 2, line_y + round(11 * scale)), label, font=small, fill=(255, 255, 255, 255))
     r = 4 * scale
     for i, f in enumerate(timeline):
         cx = x_at(f.when)
@@ -863,14 +853,42 @@ def _draw_timeline(frame: Any, timeline: list[_TimelineFrame], index: int, now: 
         outline=(0, 0, 0, 255),
         width=line_w,
     )
-    # The ends' times, under the line.
-    for when, anchor in ((first, "l"), (last, "r")):
-        text = f"{when + timedelta(hours=-3):%H:%M}"
+    # Under the line: "ahora", then each hour (with its chance of rain
+    # from the current hour on) where it doesn't run into what's there.
+    taken: list[tuple[float, float]] = []
+    label_y = line_y + round(11 * scale)
+    if first <= now <= last:
+        label = "ahora"
+        lw = draw.textlength(label, font=small)
+        nx = x_at(now)
+        draw.text((nx - lw / 2, label_y), label, font=small, fill=(255, 255, 255, 255))
+        taken.append((nx - lw / 2, nx + lw / 2))
+    frame_hour = current.when.replace(minute=0, second=0, microsecond=0)
+    hour = first.replace(minute=0, second=0, microsecond=0)
+    if hour < first:
+        hour += timedelta(hours=1)
+    gap = 6 * scale
+    while hour <= last:
+        text = f"{hour + timedelta(hours=-3):%H} h"
+        chance = (hourly_rain or {}).get(hour)
+        upcoming = hour + timedelta(hours=1) > now
+        if upcoming and chance is not None:
+            text += f" · {chance}% lluvia"
         tw = draw.textlength(text, font=small)
-        x = x_at(when) - (0 if anchor == "l" else tw)
-        if first <= now <= last and abs(x + tw / 2 - x_at(now)) < tw * 1.5:
-            continue
-        draw.text((x, line_y + round(11 * scale)), text, font=small, fill=(255, 255, 255, 170))
+        x = min(max(x_at(hour) - tw / 2, 0), width - tw)
+        if all(x + tw + gap < a or x - gap > b for a, b in taken):
+            taken.append((x, x + tw))
+            draw.line(
+                [(x_at(hour), line_y - round(4 * scale)), (x_at(hour), line_y + round(4 * scale))],
+                fill=(255, 255, 255, 255),
+                width=max(1, round(scale)),
+            )
+            if hour == frame_hour:
+                color = _AMBER + (255,) if current.lead is not None else (255, 220, 60, 255)
+            else:
+                color = (255, 255, 255, 230) if upcoming else (150, 150, 150, 255)
+            draw.text((x, label_y), text, font=small, fill=color)
+        hour += timedelta(hours=1)
 
 
 def render_radar_frames(
@@ -879,8 +897,9 @@ def render_radar_frames(
     longitude: float,
     alerts: list[dict[str, Any]] | None = None,
     current_weather: dict[str, Any] | None = None,
-    hourly_forecast: list[dict[str, Any]] | None = None,
+    hourly_rain: dict[datetime, int] | None = None,
     motion: Any | None = None,
+    headline: str | None = None,
     now: datetime | None = None,
 ) -> list[Any]:
     """Draw every animation frame (oldest first): layers, then overlays on top.
@@ -905,8 +924,10 @@ def render_radar_frames(
     shows an active alert nearby. The avisos are the current ones, drawn on
     every frame.
 
-    `current_weather` / `hourly_forecast` are coordinator.data's own fields,
-    burned into a caption banner so the image is useful standalone.
+    `current_weather` (coordinator.data's) and `headline` (the Próxima
+    lluvia sensor's title) go in the top banner, `hourly_rain` (chance of
+    rain by the hour's UTC start) on the timeline: the image is useful
+    standalone.
     """
     from PIL import Image
 
@@ -962,11 +983,11 @@ def render_radar_frames(
     def draw_panels(frame: Any, index: int) -> None:
         if visible_alerts:
             _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
-        panel_height = _draw_forecast_panel(frame, current_weather, hourly_forecast)
+        panel_height = _draw_top_panel(frame, current_weather, headline, motion)
         # Always there, even without cold tops: then the map has none of its colors.
         draw_storm_legend(frame, panel_height)
         if timeline:
-            _draw_timeline(frame, timeline, index, now)
+            _draw_timeline(frame, timeline, index, now, hourly_rain)
 
     # The names go where no panel is: draw the panels once on a blank layer
     # to know where they land.

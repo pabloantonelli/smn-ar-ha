@@ -889,6 +889,34 @@ class SMNTomorrowForecastSensor(_SMNDailyForecastSensor):
         super().__init__(coordinator, config_entry, "_tomorrow_forecast")
 
 
+def find_next_for(
+    coordinator: ArgentinaSMNDataUpdateCoordinator, config_entry: ConfigEntry
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """find_next_rain_or_storm with a coordinator's data and an entry's settings."""
+    data = coordinator.data
+    nowcast = coordinator.nowcast
+    return find_next_rain_or_storm(
+        data.hourly_forecast,
+        data.alerts,
+        data.nationwide_shortterm_alerts,
+        config_entry.data[CONF_LATITUDE],
+        config_entry.data[CONF_LONGITUDE],
+        get_alert_radius_km(config_entry),
+        open_meteo_hourly=data.open_meteo_hourly,
+        nowcast=nowcast.data if nowcast is not None else None,
+    )
+
+
+def next_rain_title(
+    coordinator: ArgentinaSMNDataUpdateCoordinator, config_entry: ConfigEntry
+) -> str | None:
+    """The Próxima lluvia sensor's `titulo` (e.g. "Tormenta posible desde el viernes a las 12:00")."""
+    if coordinator.data is None:
+        return None
+    next_any, next_storm = find_next_for(coordinator, config_entry)
+    return next_rain_message(next_any, next_storm, datetime.now(_ARG_TZ))["titulo"]
+
+
 class SMNNextRainSensor(_SMNSensorBase):
     """Próxima lluvia o tormenta: when the next rain or storm is expected.
 
@@ -922,18 +950,7 @@ class SMNNextRainSensor(_SMNSensorBase):
         return get_alert_radius_km(self._config_entry)
 
     def _find(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        data = self.coordinator.data
-        nowcast = self.coordinator.nowcast
-        return find_next_rain_or_storm(
-            data.hourly_forecast,
-            data.alerts,
-            data.nationwide_shortterm_alerts,
-            self._config_entry.data[CONF_LATITUDE],
-            self._config_entry.data[CONF_LONGITUDE],
-            self._radius_km,
-            open_meteo_hourly=data.open_meteo_hourly,
-            nowcast=nowcast.data if nowcast is not None else None,
-        )
+        return find_next_for(self.coordinator, self._config_entry)
 
     @property
     def native_value(self) -> datetime | None:

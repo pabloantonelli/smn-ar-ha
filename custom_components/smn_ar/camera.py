@@ -10,6 +10,7 @@ warning/shortterm data used by sensor.py).
 from __future__ import annotations
 
 import asyncio
+import functools
 from datetime import datetime, timedelta
 import logging
 from pathlib import Path
@@ -55,6 +56,8 @@ from .devices import device_info
 from .coordinator import ArgentinaSMNData, ArgentinaSMNDataUpdateCoordinator
 from .alerts_map import build_country_alerts_jpeg
 from .radar import RadarLayers, fetch_radar_layers, render_radar_frames
+from .sensor import next_rain_title
+from .weather import open_meteo_hourly_forecast
 from .satellite import build_region_animation_frames, encode_gif, encode_mp4
 
 _LOGGER = logging.getLogger(__name__)
@@ -325,6 +328,27 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
         self._longitude = longitude
         self._layers: RadarLayers | None = None
         self._layers_fetched_at = 0.0
+        self._drawn_motion: Any | None = None
+
+    def _nowcast_motion(self) -> Any | None:
+        nowcast = self.coordinator.nowcast.data if self.coordinator.nowcast else None
+        return nowcast.motion if nowcast else None
+
+    async def async_added_to_hass(self) -> None:
+        """Also redraw when the nowcast's motion arrives or changes.
+
+        Right after a restart the camera draws before the nowcast's first
+        fetch is done: without this, no forecast frames until the next
+        scheduled refresh. Only a redraw: the layers are already there.
+        """
+        await super().async_added_to_hass()
+        if self.coordinator.nowcast is not None:
+            self.async_on_remove(self.coordinator.nowcast.async_add_listener(self._handle_nowcast_update))
+
+    @callback
+    def _handle_nowcast_update(self) -> None:
+        if self._layers is not None and self._nowcast_motion() != self._drawn_motion:
+            self._async_start_refresh()
 
     async def _async_build_image(self, alerts: list[dict[str, Any]]) -> bytes | None:
         # A minute of slack, so the scheduled refresh always fetches again.
@@ -336,16 +360,26 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
         data = self.coordinator.data
         # The forecast frames move the clouds like the next-rain nowcast
         # does: its motion (radar, infrared, or the 700 hPa wind).
-        nowcast = self.coordinator.nowcast.data if self.coordinator.nowcast else None
+        motion = self._nowcast_motion()
+        self._drawn_motion = motion
+        # The chance of rain by hour, as the weather entity gives it.
+        hourly_rain = {
+            datetime.fromisoformat(hour["datetime"]): hour["precipitation_probability"]
+            for hour in (open_meteo_hourly_forecast(data.open_meteo_hourly) if data else [])
+            if hour.get("precipitation_probability") is not None
+        }
         frames = await self.hass.async_add_executor_job(
-            render_radar_frames,
-            self._layers,
-            self._latitude,
-            self._longitude,
-            alerts,
-            data.current_weather_data if data else None,
-            data.hourly_forecast if data else None,
-            nowcast.motion if nowcast else None,
+            functools.partial(
+                render_radar_frames,
+                self._layers,
+                self._latitude,
+                self._longitude,
+                alerts,
+                data.current_weather_data if data else None,
+                hourly_rain=hourly_rain,
+                motion=motion,
+                headline=next_rain_title(self.coordinator, self._config_entry),
+            )
         )
         image = await self.hass.async_add_executor_job(encode_gif, frames)
         # The GIF is what a snapshot waits for; the MP4 follows on its own.

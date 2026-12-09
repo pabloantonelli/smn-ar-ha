@@ -91,7 +91,7 @@ def test_forecast_frames_follow_the_observed_ones() -> None:
     )
     assert len(frames) == 3 + FORECAST_FRAMES
     # The storm moved to the SE: its old corner is clear in the last forecast frame.
-    corner = (60, 60)
+    corner = (80, 120)  # below the top banner
     assert frames[2].getpixel(corner) != frames[-1].getpixel(corner)
 
 
@@ -110,3 +110,35 @@ def test_duration() -> None:
     assert _duration(25) == "25 min"
     assert _duration(60) == "1 h"
     assert _duration(115) == "1 h 55 min"
+
+
+def test_camera_redraws_when_the_motion_arrives() -> None:
+    """Right after a restart the camera draws before the nowcast has a motion."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import MagicMock
+
+    # HA's camera component imports turbojpeg, a native library the test
+    # environment may lack; nothing here encodes a JPEG.
+    stub = ModuleType("turbojpeg")
+    stub.TurboJPEG = MagicMock
+    sys.modules.setdefault("turbojpeg", stub)
+    from custom_components.smn_ar.camera import SMNRadarCamera
+
+    camera = SMNRadarCamera.__new__(SMNRadarCamera)
+    camera.coordinator = SimpleNamespace(nowcast=SimpleNamespace(data=None))
+    camera._layers = _layers()
+    camera._drawn_motion = None
+    camera._async_start_refresh = MagicMock()
+
+    camera._handle_nowcast_update()  # still no motion
+    camera._async_start_refresh.assert_not_called()
+
+    motion = Motion(speed_kmh=33, toward_deg=90, source="satélite infrarrojo")
+    camera.coordinator.nowcast.data = SimpleNamespace(motion=motion)
+    camera._handle_nowcast_update()
+    camera._async_start_refresh.assert_called_once()
+
+    camera._drawn_motion = motion  # drawn with it: nothing new
+    camera._handle_nowcast_update()
+    camera._async_start_refresh.assert_called_once()
