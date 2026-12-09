@@ -84,8 +84,17 @@ BASEMAP_TILE_URL_TEMPLATE: Final = "https://tile.openstreetmap.org/{z}/{x}/{y}.p
 BASEMAP_USER_AGENT: Final = (
     "smn-ar-ha-radar/1.0 (+https://github.com/pabloantonelli/smn-ar-ha)"
 )
+# The radar camera's basemap has no place names: the clouds would cover
+# them. radar.py draws its own names (GeoNames, data/ar_localidades.json)
+# on top of everything. Esri's light gray canvas, without its reference
+# (labels) layer; no key needed. CARTO's no-labels tiles now need one.
+RADAR_BASEMAP_TILE_URL_TEMPLATE: Final = (
+    "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+    "World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+)
 RADAR_CAMERA_ATTRIBUTION: Final = (
-    "Imagery by NASA GIBS / NOAA GOES-East · Map © OpenStreetMap contributors"
+    "Imagery by NASA GIBS / NOAA GOES-East · Map: Esri, HERE, Garmin, © OpenStreetMap contributors"
+    " · Places: GeoNames"
 )
 # Spanish labels for HA condition strings, used to caption the radar
 # snapshot image (drawn with Pillow, not HA's own translation system —

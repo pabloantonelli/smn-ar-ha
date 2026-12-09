@@ -17,7 +17,9 @@ so a change in the avisos only redraws the frames, without fetching again.
 from __future__ import annotations
 
 import asyncio
+import functools
 import io
+import json
 import logging
 import math
 import os
@@ -29,14 +31,15 @@ import aiohttp
 import async_timeout
 
 _FONT_PATH = os.path.join(os.path.dirname(__file__), "fonts", "DejaVuSans.ttf")
+_PLACES_PATH = os.path.join(os.path.dirname(__file__), "data", "ar_localidades.json")
 
 from .boundaries import draw_region_overlay, get_country_rings
 from .const import (
-    BASEMAP_TILE_URL_TEMPLATE,
     BASEMAP_USER_AGENT,
     CONDITION_ID_MAP,
     CONDITION_LABELS_ES,
     RADAR_ANIMATION_FRAMES,
+    RADAR_BASEMAP_TILE_URL_TEMPLATE,
     RADAR_TILE_GRID,
     RADAR_TILE_SIZE,
     RADAR_ZOOM,
@@ -125,39 +128,170 @@ def filter_alerts_in_view(
     return visible
 
 
-def _draw_alert_polygons(
-    frame: Any, alerts: list[dict[str, Any]], center_x: int, center_y: int
-) -> None:
-    """Draw SMN's own avisos-a-muy-corto-plazo alert zone polygons on the frame.
+# The aviso zone, legible over any cloud color: a hatched tint inside, and
+# a red line between a white and a dark one (red alone vanishes over the
+# red/purple storm tops).
+_ALERT_RED = (230, 20, 30)
+_ALERT_FILL_ALPHA = 40
+_ALERT_HATCH_ALPHA = 110
+_ALERT_HATCH_SPACING = 14  # px, at the reference 768-px frame
 
-    Uses the "geometry" field already returned by warning/shortterm — not an
-    external data source, just visualizing data this integration already
-    fetches from SMN. This is what actually matters most (where the active
-    alert zone is), and unlike third-party radar mosaics it's always
-    accurate for Argentina since it comes straight from SMN.
-    """
-    from PIL import ImageDraw
 
-    half = RADAR_TILE_GRID // 2
-    # World-pixel coordinate of this mosaic's top-left corner.
-    origin_x = (center_x - half) * RADAR_TILE_SIZE
-    origin_y = (center_y - half) * RADAR_TILE_SIZE
-
-    draw = ImageDraw.Draw(frame, "RGBA")
-
+def _alert_rings_px(
+    alerts: list[dict[str, Any]], origin_x: int, origin_y: int
+) -> list[list[tuple[float, float]]]:
+    rings = []
     for alert in alerts:
         geometry = alert.get("geometry") or {}
-        coordinates = geometry.get("coordinates") or []
-        for ring in coordinates:
+        for ring in geometry.get("coordinates") or []:
             points = []
             for lon, lat in ring:
                 px, py = _deg2pixel(lat, lon, RADAR_ZOOM)
                 points.append((px - origin_x, py - origin_y))
             if len(points) >= 3:
-                draw.polygon(points, outline=(220, 20, 20, 255), width=3)
-                centroid_x = sum(p[0] for p in points) / len(points)
-                centroid_y = sum(p[1] for p in points) / len(points)
-                _draw_storm_icon(draw, centroid_x, centroid_y)
+                rings.append(points)
+    return rings
+
+
+def alert_polygons_layer(
+    size: int, alerts: list[dict[str, Any]], center_x: int, center_y: int
+) -> Any | None:
+    """SMN's avisos-a-muy-corto-plazo zones as a transparent `size`-px layer, or None.
+
+    Uses the "geometry" field already returned by warning/shortterm — not an
+    external data source, just visualizing data this integration already
+    fetches from SMN. The same avisos are on every frame, so it's drawn
+    once and composited onto each.
+    """
+    from PIL import Image, ImageChops, ImageDraw
+
+    half = RADAR_TILE_GRID // 2
+    rings = _alert_rings_px(
+        alerts, (center_x - half) * RADAR_TILE_SIZE, (center_y - half) * RADAR_TILE_SIZE
+    )
+    if not rings:
+        return None
+    scale = size / 768
+
+    # Inside: a light red tint plus dark diagonal hatching (dark reads over
+    # the red/purple tops too), clipped to the zones.
+    inside = Image.new("L", (size, size), 0)
+    inside_draw = ImageDraw.Draw(inside)
+    for points in rings:
+        inside_draw.polygon(points, fill=255)
+    layer = Image.new("RGBA", (size, size), _ALERT_RED + (0,))
+    layer.putalpha(inside.point(lambda v: v * _ALERT_FILL_ALPHA // 255))
+    lines = Image.new("L", (size, size), 0)
+    lines_draw = ImageDraw.Draw(lines)
+    spacing = max(8, round(_ALERT_HATCH_SPACING * scale))
+    for offset in range(-size, size, spacing):
+        lines_draw.line([(offset, size), (offset + size, 0)], fill=_ALERT_HATCH_ALPHA, width=max(2, round(2 * scale)))
+    hatch = Image.new("RGBA", (size, size), (20, 20, 20, 0))
+    hatch.putalpha(ImageChops.multiply(inside, lines))
+    layer.alpha_composite(hatch)
+
+    # The border: dark halo, white, red.
+    draw = ImageDraw.Draw(layer, "RGBA")
+    for color, width in (((20, 20, 20, 200), 11), ((255, 255, 255, 255), 7), (_ALERT_RED + (255,), 4)):
+        for points in rings:
+            draw.line(points + [points[0]], fill=color, width=max(2, round(width * scale)), joint="curve")
+    for points in rings:
+        centroid_x = sum(p[0] for p in points) / len(points)
+        centroid_y = sum(p[1] for p in points) / len(points)
+        _draw_storm_icon(draw, centroid_x, centroid_y, size=max(22, round(26 * scale)))
+    return layer
+
+
+@functools.lru_cache(maxsize=1)
+def _load_places() -> list[tuple[str, float, float, int]]:
+    """Argentina's towns (GeoNames, 5000+ inhabitants or provincial capitals), biggest first."""
+    try:
+        with open(_PLACES_PATH, encoding="utf-8") as f:
+            return [tuple(place) for place in json.load(f)["places"]]
+    except (OSError, ValueError, KeyError) as err:
+        _LOGGER.warning("Could not load the place names (%s): %s", _PLACES_PATH, err)
+        return []
+
+
+def place_labels_layer(
+    size: int,
+    center_x: int,
+    center_y: int,
+    reserved: Any | None = None,
+    location: tuple[float, float] | None = None,
+) -> Any | None:
+    """The towns' names as a transparent `size`-px layer, drawn over the clouds.
+
+    Biggest towns first, each one only where it doesn't touch a name
+    already placed, nor the panels (`reserved`: an "L" image, non-zero
+    where they are), nor the location's pin. White text with a dark
+    outline: legible on the gray map and on any cloud color.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    places = _load_places()
+    if not places:
+        return None
+    half = RADAR_TILE_GRID // 2
+    origin_x = (center_x - half) * RADAR_TILE_SIZE
+    origin_y = (center_y - half) * RADAR_TILE_SIZE
+    scale = size / 768
+    sizes = ((500_000, 17), (100_000, 15), (30_000, 13), (0, 11))
+    fonts: dict[int, Any] = {}
+    layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer, "RGBA")
+    taken: list[tuple[float, float, float, float]] = []
+    if location:
+        px, py = _deg2pixel(location[0], location[1], RADAR_ZOOM)
+        x, y = px - origin_x, py - origin_y
+        taken.append((x - 10 * scale, y - 10 * scale, x + 10 * scale, y + 10 * scale))
+    margin = 3 * scale
+    placed = 0
+    for name, lat, lon, population in places:
+        px, py = _deg2pixel(lat, lon, RADAR_ZOOM)
+        x, y = px - origin_x, py - origin_y
+        if not (0 <= x < size and 0 <= y < size):
+            continue
+        font_size = round(next(pt for minimum, pt in sizes if population >= minimum) * scale)
+        if font_size not in fonts:
+            try:
+                fonts[font_size] = ImageFont.truetype(_FONT_PATH, size=font_size)
+            except OSError:
+                return None
+        font = fonts[font_size]
+        dot = max(2.0, 2.5 * scale)
+        left, top, right, bottom = draw.textbbox((0, 0), name, font=font, stroke_width=2)
+        width, height = right - left, bottom - top
+        # The name to the right of the dot; to its left if that's taken.
+        for text_x in (x + dot + 3 * scale, x - dot - 3 * scale - width):
+            box = (min(text_x, x - dot), y - height / 2, max(text_x + width, x + dot), y + height / 2)
+            if box[0] < 0 or box[2] > size or box[1] < 0 or box[3] > size:
+                continue
+            padded = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
+            if any(
+                padded[0] < t[2] and padded[2] > t[0] and padded[1] < t[3] and padded[3] > t[1]
+                for t in taken
+            ):
+                continue
+            if reserved is not None and reserved.crop(tuple(round(v) for v in box)).getbbox():
+                continue
+            taken.append(box)
+            draw.ellipse(
+                [(x - dot, y - dot), (x + dot, y + dot)], fill=(255, 255, 255, 255), outline=(20, 20, 20, 255)
+            )
+            draw.text(
+                (text_x - left, y - height / 2 - top),
+                name,
+                font=font,
+                fill=(255, 255, 255, 255),
+                stroke_width=2,
+                stroke_fill=(20, 20, 20, 255),
+            )
+            placed += 1
+            break
+        if placed >= 30:
+            break
+    return layer if placed else None
 
 
 def _draw_location_pin(
@@ -179,12 +313,15 @@ def _draw_location_pin(
     x, y = px - origin_x, py - origin_y
 
     draw = ImageDraw.Draw(frame, "RGBA")
-    radius = 3.5
+    scale = frame.width / 768
+    radius = max(4.0, 5 * scale)
+    halo = radius + max(2.0, 2 * scale)
+    draw.ellipse([(x - halo, y - halo), (x + halo, y + halo)], fill=(20, 20, 20, 230))
     draw.ellipse(
         [(x - radius, y - radius), (x + radius, y + radius)],
         fill=(255, 220, 60, 255),
-        outline=(30, 30, 30, 220),
-        width=1,
+        outline=(255, 255, 255, 255),
+        width=max(1, round(scale)),
     )
 
 
@@ -474,7 +611,7 @@ async def _fetch_basemap_mosaic(
 
     positions = [(dx, dy) for dx in range(-half, half + 1) for dy in range(-half, half + 1)]
     urls = [
-        BASEMAP_TILE_URL_TEMPLATE.format(z=RADAR_ZOOM, x=center_x + dx, y=center_y + dy)
+        RADAR_BASEMAP_TILE_URL_TEMPLATE.format(z=RADAR_ZOOM, x=center_x + dx, y=center_y + dy)
         for dx, dy in positions
     ]
     tiles = await asyncio.gather(
@@ -600,6 +737,28 @@ def render_radar_frames(
     visible_alerts = filter_alerts_in_view(alerts, center_x, center_y) if alerts else []
     total = len(layers.frames)
     timeline_height = _caption_bar_height(size, total > 1)
+    alerts_layer = (
+        alert_polygons_layer(size, visible_alerts, center_x, center_y) if visible_alerts else None
+    )
+
+    def draw_panels(frame: Any, index: int, when: datetime) -> None:
+        if visible_alerts:
+            _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
+        panel_height = _draw_forecast_panel(frame, current_weather, hourly_forecast)
+        # Always there, even without cold tops: then the map has none of its colors.
+        draw_storm_legend(frame, panel_height)
+        _draw_caption(frame, _format_frame_caption(when), frame_index=index, total_frames=total)
+
+    # The names go where no panel is: draw the panels once on a blank layer
+    # to know where they land.
+    from PIL import Image
+
+    panels = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    if layers.frames:
+        draw_panels(panels, 0, layers.frames[0].when)
+    labels_layer = place_labels_layer(
+        size, center_x, center_y, reserved=panels.getchannel("A"), location=(latitude, longitude)
+    )
 
     frames = []
     for i, (frame_data, clouds) in enumerate(zip(layers.frames, cloud_layers)):
@@ -610,15 +769,11 @@ def render_radar_frames(
             draw_region_overlay(
                 frame, rings, lambda lat, lon: _deg2pixel(lat, lon, RADAR_ZOOM), origin_x, origin_y
             )
-        if visible_alerts:
-            _draw_alert_polygons(frame, visible_alerts, center_x, center_y)
-            _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
+        if alerts_layer is not None:
+            frame.alpha_composite(alerts_layer)
+        if labels_layer is not None:
+            frame.alpha_composite(labels_layer)
         _draw_location_pin(frame, latitude, longitude, center_x, center_y)
-        panel_height = _draw_forecast_panel(frame, current_weather, hourly_forecast)
-        # Always there, even without cold tops: then the map has none of its colors.
-        draw_storm_legend(frame, panel_height)
-        _draw_caption(
-            frame, _format_frame_caption(frame_data.when), frame_index=i, total_frames=total
-        )
+        draw_panels(frame, i, frame_data.when)
         frames.append(frame.convert("RGB"))
     return frames
