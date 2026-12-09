@@ -91,7 +91,7 @@ def test_forecast_frames_follow_the_observed_ones() -> None:
     )
     assert len(frames) == 3 + FORECAST_FRAMES
     # The storm moved to the SE: its old corner is clear in the last forecast frame.
-    corner = (60, 60)
+    corner = (80, 120)  # below the top banner
     assert frames[2].getpixel(corner) != frames[-1].getpixel(corner)
 
 
