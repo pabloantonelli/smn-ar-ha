@@ -17,7 +17,8 @@ hora por hora, el radar, el satélite y la chance de tormenta.
 | [Open-Meteo](https://open-meteo.com) | Pronóstico hora por hora, y los modelos ECMWF AIFS y UK Met Office para la chance de tormenta y de lluvia mañana |
 | SINARAME y RainViewer | Radar, para ver la lluvia que se acerca |
 | NASA GIBS (GOES-East) | Satélite visible e infrarrojo, para ver las tormentas donde no hay radar |
-| OpenStreetMap | Los mapas de fondo |
+| OpenStreetMap y Esri | Los mapas de fondo (el de la cámara Radar es el gris de Esri, sin nombres, para que las nubes no los tapen) |
+| GeoNames | Los nombres de las localidades sobre el mapa Radar |
 
 Las chances no son las que dan las fuentes tal cual: se calibraron contra un
 año de observaciones de aeropuertos argentinos, así que dicen cuántas veces
@@ -90,6 +91,16 @@ según lo fría que está su parte de arriba:
 | Naranja | Tormenta débil |
 | Rojo | Tormenta |
 | Violeta | Tormenta fuerte |
+
+El Radar sigue con hasta 2 horas de **pronóstico**. Toma la última imagen
+del satélite y mueve las nubes en la dirección y a la velocidad en que
+vienen avanzando. La barra de abajo separa lo observado (blanco) del
+pronóstico (amarillo, con una marca en "ahora"). En cada cuadro de
+pronóstico indica la confianza, que baja a medida que se mira más
+adelante: las tormentas también crecen o se deshacen, y eso no se puede
+prever moviendo la imagen. Comparado con lo que mostró el satélite
+después, en tormentas acertó la ubicación (a unos 20 km) muy bien en la
+primera media hora, razonablemente hasta 1 h y apenas a las 2 h.
 
 ## Tarjetas
 
@@ -283,7 +294,7 @@ mañana" y del SMN para compararlos.
   puerto local ([README](addons/smn_proxy/README.md)). La integración sólo
   habla con ese proxy.
 - **Las demás fuentes** (Open-Meteo, SINARAME, RainViewer, NASA GIBS,
-  OpenStreetMap) se consultan directo, sin pasar por el proxy. Todas son
+  OpenStreetMap, Esri) se consultan directo, sin pasar por el proxy. Todas son
   gratuitas y no necesitan clave.
 
 ## Créditos

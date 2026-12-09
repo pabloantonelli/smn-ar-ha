@@ -2,8 +2,9 @@
 
 The camera shows the infrared satellite's cold cloud tops over the last
 RADAR_ANIMATION_FRAMES 10-min slots, as a small map mosaic around a lat/lon,
-with SMN's own active alert zones and a short weather/forecast caption on
-top. camera.py encodes the frames like the satellite cameras: a GIF as the
+with SMN's own active alert zones, town names and a short weather/forecast
+caption on top, then up to RADAR_FORECAST_MINUTES of forecast frames (the
+latest infrared slid along the nowcast's motion). camera.py encodes the frames like the satellite cameras: a GIF as the
 camera image and an MP4 for the dashboard card.
 
 It used to draw the precipitation radar (RainViewer, then SINARAME) too,
@@ -17,7 +18,9 @@ so a change in the avisos only redraws the frames, without fetching again.
 from __future__ import annotations
 
 import asyncio
+import functools
 import io
+import json
 import logging
 import math
 import os
@@ -29,14 +32,15 @@ import aiohttp
 import async_timeout
 
 _FONT_PATH = os.path.join(os.path.dirname(__file__), "fonts", "DejaVuSans.ttf")
+_PLACES_PATH = os.path.join(os.path.dirname(__file__), "data", "ar_localidades.json")
 
 from .boundaries import draw_region_overlay, get_country_rings
 from .const import (
-    BASEMAP_TILE_URL_TEMPLATE,
     BASEMAP_USER_AGENT,
     CONDITION_ID_MAP,
     CONDITION_LABELS_ES,
     RADAR_ANIMATION_FRAMES,
+    RADAR_BASEMAP_TILE_URL_TEMPLATE,
     RADAR_TILE_GRID,
     RADAR_TILE_SIZE,
     RADAR_ZOOM,
@@ -125,39 +129,170 @@ def filter_alerts_in_view(
     return visible
 
 
-def _draw_alert_polygons(
-    frame: Any, alerts: list[dict[str, Any]], center_x: int, center_y: int
-) -> None:
-    """Draw SMN's own avisos-a-muy-corto-plazo alert zone polygons on the frame.
+# The aviso zone, legible over any cloud color: a hatched tint inside, and
+# a red line between a white and a dark one (red alone vanishes over the
+# red/purple storm tops).
+_ALERT_RED = (230, 20, 30)
+_ALERT_FILL_ALPHA = 40
+_ALERT_HATCH_ALPHA = 110
+_ALERT_HATCH_SPACING = 14  # px, at the reference 768-px frame
 
-    Uses the "geometry" field already returned by warning/shortterm — not an
-    external data source, just visualizing data this integration already
-    fetches from SMN. This is what actually matters most (where the active
-    alert zone is), and unlike third-party radar mosaics it's always
-    accurate for Argentina since it comes straight from SMN.
-    """
-    from PIL import ImageDraw
 
-    half = RADAR_TILE_GRID // 2
-    # World-pixel coordinate of this mosaic's top-left corner.
-    origin_x = (center_x - half) * RADAR_TILE_SIZE
-    origin_y = (center_y - half) * RADAR_TILE_SIZE
-
-    draw = ImageDraw.Draw(frame, "RGBA")
-
+def _alert_rings_px(
+    alerts: list[dict[str, Any]], origin_x: int, origin_y: int
+) -> list[list[tuple[float, float]]]:
+    rings = []
     for alert in alerts:
         geometry = alert.get("geometry") or {}
-        coordinates = geometry.get("coordinates") or []
-        for ring in coordinates:
+        for ring in geometry.get("coordinates") or []:
             points = []
             for lon, lat in ring:
                 px, py = _deg2pixel(lat, lon, RADAR_ZOOM)
                 points.append((px - origin_x, py - origin_y))
             if len(points) >= 3:
-                draw.polygon(points, outline=(220, 20, 20, 255), width=3)
-                centroid_x = sum(p[0] for p in points) / len(points)
-                centroid_y = sum(p[1] for p in points) / len(points)
-                _draw_storm_icon(draw, centroid_x, centroid_y)
+                rings.append(points)
+    return rings
+
+
+def alert_polygons_layer(
+    size: int, alerts: list[dict[str, Any]], center_x: int, center_y: int
+) -> Any | None:
+    """SMN's avisos-a-muy-corto-plazo zones as a transparent `size`-px layer, or None.
+
+    Uses the "geometry" field already returned by warning/shortterm — not an
+    external data source, just visualizing data this integration already
+    fetches from SMN. The same avisos are on every frame, so it's drawn
+    once and composited onto each.
+    """
+    from PIL import Image, ImageChops, ImageDraw
+
+    half = RADAR_TILE_GRID // 2
+    rings = _alert_rings_px(
+        alerts, (center_x - half) * RADAR_TILE_SIZE, (center_y - half) * RADAR_TILE_SIZE
+    )
+    if not rings:
+        return None
+    scale = size / 768
+
+    # Inside: a light red tint plus dark diagonal hatching (dark reads over
+    # the red/purple tops too), clipped to the zones.
+    inside = Image.new("L", (size, size), 0)
+    inside_draw = ImageDraw.Draw(inside)
+    for points in rings:
+        inside_draw.polygon(points, fill=255)
+    layer = Image.new("RGBA", (size, size), _ALERT_RED + (0,))
+    layer.putalpha(inside.point(lambda v: v * _ALERT_FILL_ALPHA // 255))
+    lines = Image.new("L", (size, size), 0)
+    lines_draw = ImageDraw.Draw(lines)
+    spacing = max(8, round(_ALERT_HATCH_SPACING * scale))
+    for offset in range(-size, size, spacing):
+        lines_draw.line([(offset, size), (offset + size, 0)], fill=_ALERT_HATCH_ALPHA, width=max(2, round(2 * scale)))
+    hatch = Image.new("RGBA", (size, size), (20, 20, 20, 0))
+    hatch.putalpha(ImageChops.multiply(inside, lines))
+    layer.alpha_composite(hatch)
+
+    # The border: dark halo, white, red.
+    draw = ImageDraw.Draw(layer, "RGBA")
+    for color, width in (((20, 20, 20, 200), 11), ((255, 255, 255, 255), 7), (_ALERT_RED + (255,), 4)):
+        for points in rings:
+            draw.line(points + [points[0]], fill=color, width=max(2, round(width * scale)), joint="curve")
+    for points in rings:
+        centroid_x = sum(p[0] for p in points) / len(points)
+        centroid_y = sum(p[1] for p in points) / len(points)
+        _draw_storm_icon(draw, centroid_x, centroid_y, size=max(22, round(26 * scale)))
+    return layer
+
+
+@functools.lru_cache(maxsize=1)
+def _load_places() -> list[tuple[str, float, float, int]]:
+    """Argentina's towns (GeoNames, 5000+ inhabitants or provincial capitals), biggest first."""
+    try:
+        with open(_PLACES_PATH, encoding="utf-8") as f:
+            return [tuple(place) for place in json.load(f)["places"]]
+    except (OSError, ValueError, KeyError) as err:
+        _LOGGER.warning("Could not load the place names (%s): %s", _PLACES_PATH, err)
+        return []
+
+
+def place_labels_layer(
+    size: int,
+    center_x: int,
+    center_y: int,
+    reserved: Any | None = None,
+    location: tuple[float, float] | None = None,
+) -> Any | None:
+    """The towns' names as a transparent `size`-px layer, drawn over the clouds.
+
+    Biggest towns first, each one only where it doesn't touch a name
+    already placed, nor the panels (`reserved`: an "L" image, non-zero
+    where they are), nor the location's pin. White text with a dark
+    outline: legible on the gray map and on any cloud color.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    places = _load_places()
+    if not places:
+        return None
+    half = RADAR_TILE_GRID // 2
+    origin_x = (center_x - half) * RADAR_TILE_SIZE
+    origin_y = (center_y - half) * RADAR_TILE_SIZE
+    scale = size / 768
+    sizes = ((500_000, 17), (100_000, 15), (30_000, 13), (0, 11))
+    fonts: dict[int, Any] = {}
+    layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer, "RGBA")
+    taken: list[tuple[float, float, float, float]] = []
+    if location:
+        px, py = _deg2pixel(location[0], location[1], RADAR_ZOOM)
+        x, y = px - origin_x, py - origin_y
+        taken.append((x - 10 * scale, y - 10 * scale, x + 10 * scale, y + 10 * scale))
+    margin = 3 * scale
+    placed = 0
+    for name, lat, lon, population in places:
+        px, py = _deg2pixel(lat, lon, RADAR_ZOOM)
+        x, y = px - origin_x, py - origin_y
+        if not (0 <= x < size and 0 <= y < size):
+            continue
+        font_size = round(next(pt for minimum, pt in sizes if population >= minimum) * scale)
+        if font_size not in fonts:
+            try:
+                fonts[font_size] = ImageFont.truetype(_FONT_PATH, size=font_size)
+            except OSError:
+                return None
+        font = fonts[font_size]
+        dot = max(2.0, 2.5 * scale)
+        left, top, right, bottom = draw.textbbox((0, 0), name, font=font, stroke_width=2)
+        width, height = right - left, bottom - top
+        # The name to the right of the dot; to its left if that's taken.
+        for text_x in (x + dot + 3 * scale, x - dot - 3 * scale - width):
+            box = (min(text_x, x - dot), y - height / 2, max(text_x + width, x + dot), y + height / 2)
+            if box[0] < 0 or box[2] > size or box[1] < 0 or box[3] > size:
+                continue
+            padded = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
+            if any(
+                padded[0] < t[2] and padded[2] > t[0] and padded[1] < t[3] and padded[3] > t[1]
+                for t in taken
+            ):
+                continue
+            if reserved is not None and reserved.crop(tuple(round(v) for v in box)).getbbox():
+                continue
+            taken.append(box)
+            draw.ellipse(
+                [(x - dot, y - dot), (x + dot, y + dot)], fill=(255, 255, 255, 255), outline=(20, 20, 20, 255)
+            )
+            draw.text(
+                (text_x - left, y - height / 2 - top),
+                name,
+                font=font,
+                fill=(255, 255, 255, 255),
+                stroke_width=2,
+                stroke_fill=(20, 20, 20, 255),
+            )
+            placed += 1
+            break
+        if placed >= 30:
+            break
+    return layer if placed else None
 
 
 def _draw_location_pin(
@@ -179,12 +314,15 @@ def _draw_location_pin(
     x, y = px - origin_x, py - origin_y
 
     draw = ImageDraw.Draw(frame, "RGBA")
-    radius = 3.5
+    scale = frame.width / 768
+    radius = max(4.0, 5 * scale)
+    halo = radius + max(2.0, 2 * scale)
+    draw.ellipse([(x - halo, y - halo), (x + halo, y + halo)], fill=(20, 20, 20, 230))
     draw.ellipse(
         [(x - radius, y - radius), (x + radius, y + radius)],
         fill=(255, 220, 60, 255),
-        outline=(30, 30, 30, 220),
-        width=1,
+        outline=(255, 255, 255, 255),
+        width=max(1, round(scale)),
     )
 
 
@@ -474,7 +612,7 @@ async def _fetch_basemap_mosaic(
 
     positions = [(dx, dy) for dx in range(-half, half + 1) for dy in range(-half, half + 1)]
     urls = [
-        BASEMAP_TILE_URL_TEMPLATE.format(z=RADAR_ZOOM, x=center_x + dx, y=center_y + dy)
+        RADAR_BASEMAP_TILE_URL_TEMPLATE.format(z=RADAR_ZOOM, x=center_x + dx, y=center_y + dy)
         for dx, dy in positions
     ]
     tiles = await asyncio.gather(
@@ -504,39 +642,235 @@ class RadarLayers:
     center_x: int
     center_y: int
     basemap: Any
-    frames: list[RadarFrame]  # oldest first
+    frames: list[RadarFrame]  # oldest first, observed only (the latest is the newest GIBS has)
+    # The latest frame's infrared over a wider square, `pad` map pixels
+    # more on each side: what slides into view in the forecast frames.
+    latest_padded: Any | None = None
+    pad: int = 0
+
+
+# Forecast frames: the latest infrared slid along the nowcast's motion, up
+# to RADAR_FORECAST_MINUTES past it. scripts/backtest_ir_extrapolation.py
+# (133 storm situations, Sep-Dec 2026) found it beats leaving the clouds in
+# place at every lead, and still useful at 100-120 min.
+RADAR_FORECAST_MINUTES = 120
+RADAR_FORECAST_STEP_MINUTES = 10
+# How far around the map the latest infrared is fetched, so clouds coming
+# from outside slide in instead of a clear band. 2 h at 60 km/h.
+_FORECAST_PAD_KM = 120
+# Extra slots looked back: GIBS publishes 10-40 min late, and the animation
+# keeps RADAR_ANIMATION_FRAMES of the ones that exist.
+_LOOKBACK_EXTRA_SLOTS = 5
+_IR_ZOOM_STEP = 8  # radar map pixels per GIBS infrared pixel (zoom 9 vs 6)
 
 
 async def fetch_radar_layers(
     session: aiohttp.ClientSession, latitude: float, longitude: float
 ) -> RadarLayers:
-    """Download the basemap once, plus each frame's infrared, for the last 10-min slots."""
+    """Download the basemap once, plus the infrared of the last RADAR_ANIMATION_FRAMES published slots."""
     # Imported here: satellite.py imports this module's tile math.
+    from .nowcast import km_per_pixel
     from .satellite import fetch_cold_cloud_tops_rasters
 
     now = datetime.now(timezone.utc)
     aligned = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
-    times = [aligned - timedelta(minutes=10 * i) for i in reversed(range(RADAR_ANIMATION_FRAMES))]
+    slots = RADAR_ANIMATION_FRAMES + _LOOKBACK_EXTRA_SLOTS
+    times = [aligned - timedelta(minutes=10 * i) for i in reversed(range(slots))]
 
     center_x, center_y = _deg2tile(latitude, longitude, RADAR_ZOOM)
     half = RADAR_TILE_GRID // 2
-    basemap, cloud_tops = await asyncio.gather(
+    size = RADAR_TILE_SIZE * RADAR_TILE_GRID
+    # A whole number of infrared pixels, so the map's own square is an
+    # exact crop of the padded one.
+    pad = round(_FORECAST_PAD_KM / km_per_pixel(latitude, RADAR_ZOOM) / _IR_ZOOM_STEP) * _IR_ZOOM_STEP
+    basemap, padded = await asyncio.gather(
         _fetch_basemap_mosaic(session, center_x, center_y),
         fetch_cold_cloud_tops_rasters(
             session,
-            (center_x - half) * RADAR_TILE_SIZE,
-            (center_y - half) * RADAR_TILE_SIZE,
-            RADAR_TILE_SIZE * RADAR_TILE_GRID,
+            (center_x - half) * RADAR_TILE_SIZE - pad,
+            (center_y - half) * RADAR_TILE_SIZE - pad,
+            size + 2 * pad,
             RADAR_ZOOM,
             times,
         ),
     )
+    # fetch_cold_cloud_tops_rasters repeats the previous raster for a slot
+    # GIBS hasn't published: keep each raster at its own (first) slot only.
+    inner = (pad // _IR_ZOOM_STEP, pad // _IR_ZOOM_STEP, (pad + size) // _IR_ZOOM_STEP, (pad + size) // _IR_ZOOM_STEP)
+    crops: dict[int, Any] = {}
+    observed: list[RadarFrame] = []
+    previous = None
+    for when, raster in zip(times, padded):
+        if raster is None or raster is previous:
+            if raster is not None:
+                observed.append(RadarFrame(when, crops[id(raster)]))  # a gap: the earlier image
+            continue
+        previous = raster
+        crops[id(raster)] = raster.crop(inner)
+        observed.append(RadarFrame(when, crops[id(raster)]))
+    # Drop the trailing repeats (not published yet), then keep the newest.
+    while len(observed) > 1 and observed[-1].cloud_tops is observed[-2].cloud_tops:
+        observed.pop()
+    observed = observed[-RADAR_ANIMATION_FRAMES:]
+    if not observed:
+        observed = [RadarFrame(when, None) for when in times[-RADAR_ANIMATION_FRAMES:]]
     return RadarLayers(
         center_x,
         center_y,
         basemap,
-        [RadarFrame(when, clouds) for when, clouds in zip(times, cloud_tops)],
+        observed,
+        latest_padded=previous,
+        pad=pad,
     )
+
+
+# How much to trust a forecast frame, by minutes past the latest image:
+# storm tops located within ~20 km (FSS 20 km in the backtest) 0.89 at 20
+# min, 0.78 at 40, 0.68 at 60, 0.57 at 90, 0.48 at 120.
+_CONFIDENCE_LEVELS = ((20, 5, "alta"), (40, 4, "alta"), (60, 3, "media"), (90, 2, "baja"), (10**6, 1, "baja"))
+
+
+def forecast_confidence(lead_minutes: int) -> tuple[int, str]:
+    """(bars out of 5, word) for a forecast frame `lead_minutes` past the latest image."""
+    return next((bars, word) for limit, bars, word in _CONFIDENCE_LEVELS if lead_minutes <= limit)
+
+
+@dataclass
+class _TimelineFrame:
+    when: datetime
+    lead: int | None  # minutes past the latest image; None: observed
+
+
+_AMBER = (255, 190, 40)
+
+
+def _duration(minutes: int) -> str:
+    """"25 min", "1 h", "1 h 55 min"."""
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f"{rest} min"
+    return f"{hours} h" if not rest else f"{hours} h {rest} min"
+
+
+def _timeline_height(size: int) -> int:
+    scale = size / 768
+    return round(26 * scale) + round(22 * scale) + round(16 * scale) + 2 * round(8 * scale)
+
+
+def _draw_timeline(frame: Any, timeline: list[_TimelineFrame], index: int, now: datetime) -> None:
+    """The bottom bar: this frame's time and kind, and the scrubber.
+
+    Observed frames are white dots on a solid line; forecast ones amber
+    rings on a dashed line, after an "ahora" tick at the current time. A
+    forecast frame says so in an amber tag, with how far ahead it is and
+    the confidence as signal bars: fewer the farther ahead.
+    """
+    from PIL import ImageDraw
+
+    from .satellite import _load_font
+
+    draw = ImageDraw.Draw(frame, "RGBA")
+    width, height = frame.size
+    scale = width / 768
+    pad = round(8 * scale)
+    bar_top = height - _timeline_height(width)
+    draw.rectangle([(0, bar_top), (width, height)], fill=(0, 0, 0, 190))
+
+    # First row: tag, time, and for a forecast the confidence.
+    current = timeline[index]
+    font = _load_font(round(22 * scale))
+    small = _load_font(round(14 * scale))
+    tag_font = _load_font(round(15 * scale))
+    row_y = bar_top + pad
+    row_h = round(26 * scale)
+    local = current.when + timedelta(hours=-3)
+    minutes = round((current.when - now).total_seconds() / 60)
+    if current.lead is None:
+        tag, tag_fill, tag_text = "OBSERVADO", None, (255, 255, 255, 255)
+        relative = "recién" if minutes >= -1 else f"hace {_duration(-minutes)}"
+    else:
+        tag, tag_fill, tag_text = "PRONÓSTICO", _AMBER + (255,), (0, 0, 0, 255)
+        relative = f"en {_duration(minutes)}" if minutes > 0 else "estimado, sin imagen aún"
+    tag_w = draw.textlength(tag, font=tag_font) + 2 * pad
+    # Opaque colors only: drawing on an RGBA frame replaces, it doesn't blend.
+    draw.rounded_rectangle(
+        [(pad, row_y), (pad + tag_w, row_y + row_h)],
+        radius=round(5 * scale),
+        fill=tag_fill,
+        outline=None if tag_fill else (255, 255, 255, 255),
+        width=max(1, round(1.5 * scale)),
+    )
+    tl, tt, tr, tb = draw.textbbox((0, 0), tag, font=tag_font)
+    draw.text((pad + pad - tl, row_y + (row_h - (tb - tt)) / 2 - tt), tag, font=tag_font, fill=tag_text)
+    text = f"{local:%H:%M} · {relative}"
+    fl, ft, fr, fb = draw.textbbox((0, 0), text, font=font)
+    draw.text(
+        (pad + tag_w + pad - fl, row_y + (row_h - (fb - ft)) / 2 - ft),
+        text,
+        font=font,
+        fill=_AMBER + (255,) if current.lead is not None else (255, 255, 255, 255),
+    )
+    if current.lead is not None:
+        bars, word = forecast_confidence(current.lead)
+        label = f"confianza {word}"
+        bar_w, gap = round(6 * scale), round(3 * scale)
+        bars_w = 5 * bar_w + 4 * gap
+        label_w = draw.textlength(label, font=small)
+        x = width - pad - bars_w
+        for i in range(5):
+            h = row_h * (0.35 + 0.65 * (i + 1) / 5)
+            draw.rectangle(
+                [(x + i * (bar_w + gap), row_y + row_h - h), (x + i * (bar_w + gap) + bar_w, row_y + row_h)],
+                fill=_AMBER + (255,) if i < bars else (80, 80, 80, 255),
+            )
+        sl, st, sr, sb = draw.textbbox((0, 0), label, font=small)
+        draw.text((x - pad - label_w - sl, row_y + (row_h - (sb - st)) / 2 - st), label, font=small, fill=(255, 255, 255, 230))
+
+    # Second row: the scrubber, by time.
+    margin = round(24 * scale)
+    line_y = row_y + row_h + round(14 * scale)
+    first, last = timeline[0].when, timeline[-1].when
+    span = (last - first).total_seconds() or 1
+
+    def x_at(when: datetime) -> float:
+        return margin + (width - 2 * margin) * (when - first).total_seconds() / span
+
+    line_w = max(2, round(2 * scale))
+    observed_end = max((f.when for f in timeline if f.lead is None), default=first)
+    draw.line([(x_at(first), line_y), (x_at(observed_end), line_y)], fill=(255, 255, 255, 200), width=line_w)
+    if any(f.lead is not None for f in timeline):
+        dash, x = round(8 * scale), x_at(observed_end)
+        while x < x_at(last):
+            draw.line([(x, line_y), (min(x + dash, x_at(last)), line_y)], fill=_AMBER + (220,), width=line_w)
+            x += 2 * dash
+    if first <= now <= last:
+        nx = x_at(now)
+        draw.line([(nx, line_y - round(10 * scale)), (nx, line_y + round(10 * scale))], fill=(255, 255, 255, 255), width=line_w)
+        label = "ahora"
+        lw = draw.textlength(label, font=small)
+        draw.text((nx - lw / 2, line_y + round(11 * scale)), label, font=small, fill=(255, 255, 255, 255))
+    r = 4 * scale
+    for i, f in enumerate(timeline):
+        cx = x_at(f.when)
+        if f.lead is None:
+            draw.ellipse([(cx - r, line_y - r), (cx + r, line_y + r)], fill=(255, 255, 255, 220))
+        else:
+            draw.ellipse([(cx - r, line_y - r), (cx + r, line_y + r)], fill=(0, 0, 0, 255), outline=_AMBER + (255,), width=line_w)
+    cx, big = x_at(current.when), 8 * scale
+    draw.ellipse(
+        [(cx - big, line_y - big), (cx + big, line_y + big)],
+        fill=(255, 220, 60, 255) if current.lead is None else _AMBER + (255,),
+        outline=(0, 0, 0, 255),
+        width=line_w,
+    )
+    # The ends' times, under the line.
+    for when, anchor in ((first, "l"), (last, "r")):
+        text = f"{when + timedelta(hours=-3):%H:%M}"
+        tw = draw.textlength(text, font=small)
+        x = x_at(when) - (0 if anchor == "l" else tw)
+        if first <= now <= last and abs(x + tw / 2 - x_at(now)) < tw * 1.5:
+            continue
+        draw.text((x, line_y + round(11 * scale)), text, font=small, fill=(255, 255, 255, 170))
 
 
 def render_radar_frames(
@@ -546,8 +880,17 @@ def render_radar_frames(
     alerts: list[dict[str, Any]] | None = None,
     current_weather: dict[str, Any] | None = None,
     hourly_forecast: list[dict[str, Any]] | None = None,
+    motion: Any | None = None,
+    now: datetime | None = None,
 ) -> list[Any]:
     """Draw every animation frame (oldest first): layers, then overlays on top.
+
+    With a `motion` (nowcast.Motion: the nowcast's, from the radar, the
+    infrared or the 700 hPa wind), forecast frames follow the observed
+    ones: the latest infrared slid along it every
+    RADAR_FORECAST_STEP_MINUTES, up to RADAR_FORECAST_MINUTES ahead. The
+    clouds keep their colors: the bar at the bottom says it's a forecast,
+    and how confident.
 
     CPU only, run it in an executor. Encode with satellite.encode_gif /
     encode_mp4, like the satellite cameras.
@@ -565,44 +908,76 @@ def render_radar_frames(
     `current_weather` / `hourly_forecast` are coordinator.data's own fields,
     burned into a caption banner so the image is useful standalone.
     """
-    from .satellite import (
-        _caption_bar_height,
-        _draw_caption,
-        _format_frame_caption,
-        cold_cloud_tops_layer,
-        draw_storm_legend,
-    )
+    from PIL import Image
 
+    from .nowcast import km_per_pixel
+    from .satellite import cold_cloud_tops_layer, draw_storm_legend
+
+    now = now or datetime.now(timezone.utc)
     center_x, center_y = layers.center_x, layers.center_y
     size = layers.basemap.width
     half = RADAR_TILE_GRID // 2
     origin_x = (center_x - half) * RADAR_TILE_SIZE
     origin_y = (center_y - half) * RADAR_TILE_SIZE
 
-    # The newest frames can share one infrared raster (GIBS publishes 10-40
-    # min late): process each distinct one once.
+    # A gap repeats the earlier raster: process each distinct one once.
     processed: dict[int, Any] = {}
-    cloud_layers = []
+    cloud_layers: list[Any | None] = []
+    timeline: list[_TimelineFrame] = []
     for frame_data in layers.frames:
         raster = frame_data.cloud_tops
         if raster is not None and id(raster) not in processed:
             processed[id(raster)] = cold_cloud_tops_layer(raster, size)
         cloud_layers.append(processed.get(id(raster)) if raster is not None else None)
+        timeline.append(_TimelineFrame(frame_data.when, None))
+
+    if motion is not None and layers.latest_padded is not None and layers.frames:
+        latest = layers.frames[-1].when
+        pad = layers.pad
+        padded_layer = cold_cloud_tops_layer(layers.latest_padded, size + 2 * pad)
+        east, north = motion.east_north_kmh
+        km_px = km_per_pixel(latitude, RADAR_ZOOM)
+        for lead in range(RADAR_FORECAST_STEP_MINUTES, RADAR_FORECAST_MINUTES + 1, RADAR_FORECAST_STEP_MINUTES):
+            dx = round(east * lead / 60 / km_px)
+            dy = round(-north * lead / 60 / km_px)
+            cloud_layers.append(
+                padded_layer.crop((pad - dx, pad - dy, pad - dx + size, pad - dy + size))
+                if padded_layer is not None
+                else None
+            )
+            timeline.append(_TimelineFrame(latest + timedelta(minutes=lead), lead))
 
     # Always the national outline here, not the province's: this camera is
     # zoomed in tight around one lat/lon (a fixed ~area, no zoom control),
     # so a province boundary would usually run off-frame or be
     # unrecognizable — the country outline reads better as a "where in
-    # Argentina is this" reference at this scale. A province that's fully
-    # visible at its own natural zoom belongs on a dedicated camera
-    # instead (see satellite.py's region cameras).
+    # Argentina is this" reference at this scale.
     rings = get_country_rings()
     visible_alerts = filter_alerts_in_view(alerts, center_x, center_y) if alerts else []
-    total = len(layers.frames)
-    timeline_height = _caption_bar_height(size, total > 1)
+    timeline_height = _timeline_height(size)
+    alerts_layer = (
+        alert_polygons_layer(size, visible_alerts, center_x, center_y) if visible_alerts else None
+    )
+
+    def draw_panels(frame: Any, index: int) -> None:
+        if visible_alerts:
+            _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
+        panel_height = _draw_forecast_panel(frame, current_weather, hourly_forecast)
+        # Always there, even without cold tops: then the map has none of its colors.
+        draw_storm_legend(frame, panel_height)
+        if timeline:
+            _draw_timeline(frame, timeline, index, now)
+
+    # The names go where no panel is: draw the panels once on a blank layer
+    # to know where they land.
+    panels = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw_panels(panels, 0)
+    labels_layer = place_labels_layer(
+        size, center_x, center_y, reserved=panels.getchannel("A"), location=(latitude, longitude)
+    )
 
     frames = []
-    for i, (frame_data, clouds) in enumerate(zip(layers.frames, cloud_layers)):
+    for i, clouds in enumerate(cloud_layers):
         frame = layers.basemap.copy()
         if clouds is not None:
             frame.alpha_composite(clouds)
@@ -610,15 +985,11 @@ def render_radar_frames(
             draw_region_overlay(
                 frame, rings, lambda lat, lon: _deg2pixel(lat, lon, RADAR_ZOOM), origin_x, origin_y
             )
-        if visible_alerts:
-            _draw_alert_polygons(frame, visible_alerts, center_x, center_y)
-            _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
+        if alerts_layer is not None:
+            frame.alpha_composite(alerts_layer)
+        if labels_layer is not None:
+            frame.alpha_composite(labels_layer)
         _draw_location_pin(frame, latitude, longitude, center_x, center_y)
-        panel_height = _draw_forecast_panel(frame, current_weather, hourly_forecast)
-        # Always there, even without cold tops: then the map has none of its colors.
-        draw_storm_legend(frame, panel_height)
-        _draw_caption(
-            frame, _format_frame_caption(frame_data.when), frame_index=i, total_frames=total
-        )
+        draw_panels(frame, i)
         frames.append(frame.convert("RGB"))
     return frames
