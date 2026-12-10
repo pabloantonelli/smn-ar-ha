@@ -37,11 +37,9 @@ _PLACES_PATH = os.path.join(os.path.dirname(__file__), "data", "ar_localidades.j
 
 from .boundaries import draw_region_overlay, get_country_rings
 from .const import (
-    BASEMAP_USER_AGENT,
     CONDITION_ID_MAP,
     CONDITION_LABELS_ES,
     RADAR_ANIMATION_FRAMES,
-    RADAR_BASEMAP_TILE_URL_TEMPLATE,
     RADAR_TILE_GRID,
     RADAR_TILE_SIZE,
     RADAR_ZOOM,
@@ -576,41 +574,6 @@ async def _fetch_tile(
         return Image.new("RGBA", (RADAR_TILE_SIZE, RADAR_TILE_SIZE), (0, 0, 0, 0))
 
 
-async def _fetch_basemap_mosaic(
-    session: aiohttp.ClientSession, center_x: int, center_y: int
-):
-    """Fetch and stitch the basemap tile grid (fetched once, reused per frame).
-
-    All tiles are fetched concurrently — with a 5x5 grid that's 25 requests,
-    which sequentially (the original implementation) could take well past
-    typical notification/snapshot timeouts. In parallel it's bounded by the
-    single slowest tile instead of the sum of all of them.
-    """
-    from PIL import Image
-
-    half = RADAR_TILE_GRID // 2
-    mosaic = Image.new(
-        "RGBA",
-        (RADAR_TILE_SIZE * RADAR_TILE_GRID, RADAR_TILE_SIZE * RADAR_TILE_GRID),
-    )
-
-    positions = [(dx, dy) for dx in range(-half, half + 1) for dy in range(-half, half + 1)]
-    urls = [
-        RADAR_BASEMAP_TILE_URL_TEMPLATE.format(z=RADAR_ZOOM, x=center_x + dx, y=center_y + dy)
-        for dx, dy in positions
-    ]
-    tiles = await asyncio.gather(
-        *(_fetch_tile(session, url, headers={"User-Agent": BASEMAP_USER_AGENT}) for url in urls)
-    )
-
-    for (dx, dy), tile_img in zip(positions, tiles):
-        mosaic.paste(
-            tile_img, ((dx + half) * RADAR_TILE_SIZE, (dy + half) * RADAR_TILE_SIZE)
-        )
-
-    return mosaic
-
-
 @dataclass
 class RadarFrame:
     """One animation frame's data, before anything is drawn on it."""
@@ -625,7 +588,7 @@ class RadarLayers:
 
     center_x: int
     center_y: int
-    basemap: Any
+    basemap: Any  # the map under the clouds (basemap.draw_radar_base)
     frames: list[RadarFrame]  # oldest first, observed only (the latest is the newest GIBS has)
     # The latest frame's infrared over a wider square, `pad` map pixels
     # more on each side: what slides into view in the forecast frames.
@@ -638,6 +601,8 @@ class RadarLayers:
     # the area's motion (the banner's arrow) and each region's, over `padded`.
     motion: Any | None = None
     flow: Any | None = None
+    # The map's lines over the clouds (basemap.draw_radar_reference).
+    reference: Any | None = None
 
 
 # Forecast frames: the latest infrared slid along its own motion, up
@@ -657,10 +622,39 @@ _LOOKBACK_EXTRA_SLOTS = 5
 _IR_ZOOM_STEP = 8  # radar map pixels per GIBS infrared pixel (zoom 9 vs 6)
 
 
+def radar_view_bbox(latitude: float, longitude: float, margin_deg: float = 0.1) -> tuple[float, float, float, float]:
+    """(south, west, north, east) of the Radar's map around a location, plus a margin."""
+    center_x, center_y = _deg2tile(latitude, longitude, RADAR_ZOOM)
+    half = RADAR_TILE_GRID // 2
+    north, west = _tile2deg(center_x - half, center_y - half, RADAR_ZOOM)
+    south, east = _tile2deg(center_x + half + 1, center_y + half + 1, RADAR_ZOOM)
+    return (south - margin_deg, west - margin_deg, north + margin_deg, east + margin_deg)
+
+
+def draw_map_layers(center_x: int, center_y: int, osm: dict[str, Any] | None) -> tuple[Any, Any]:
+    """(the map under the clouds, its lines over them) for a Radar centered on that tile.
+
+    CPU only, run it in an executor. `osm` is basemap.fetch_osm_features'
+    roads and water; without it, the land and the lines only.
+    """
+    from .basemap import draw_radar_base, draw_radar_reference
+
+    half = RADAR_TILE_GRID // 2
+    origin_x = (center_x - half) * RADAR_TILE_SIZE
+    origin_y = (center_y - half) * RADAR_TILE_SIZE
+    size = RADAR_TILE_SIZE * RADAR_TILE_GRID
+
+    def to_px(lat: float, lon: float) -> tuple[float, float]:
+        x, y = _deg2pixel(lat, lon, RADAR_ZOOM)
+        return x - origin_x, y - origin_y
+
+    return draw_radar_base(size, to_px, osm), draw_radar_reference(size, to_px, osm)
+
+
 async def fetch_radar_layers(
-    session: aiohttp.ClientSession, latitude: float, longitude: float
+    session: aiohttp.ClientSession, latitude: float, longitude: float, osm: dict[str, Any] | None = None
 ) -> RadarLayers:
-    """Download the basemap once, plus the infrared of the last RADAR_ANIMATION_FRAMES published slots."""
+    """Draw the map (with `osm`'s roads and water, see draw_map_layers), plus fetch the infrared of the last RADAR_ANIMATION_FRAMES published slots."""
     # Imported here: satellite.py imports this module's tile math.
     from .nowcast import km_per_pixel
     from .satellite import fetch_cold_cloud_tops_rasters
@@ -676,8 +670,8 @@ async def fetch_radar_layers(
     # A whole number of infrared pixels, so the map's own square is an
     # exact crop of the padded one.
     pad = round(_FORECAST_PAD_KM / km_per_pixel(latitude, RADAR_ZOOM) / _IR_ZOOM_STEP) * _IR_ZOOM_STEP
-    basemap, padded = await asyncio.gather(
-        _fetch_basemap_mosaic(session, center_x, center_y),
+    (basemap, reference), padded = await asyncio.gather(
+        asyncio.get_running_loop().run_in_executor(None, draw_map_layers, center_x, center_y, osm),
         fetch_cold_cloud_tops_rasters(
             session,
             (center_x - half) * RADAR_TILE_SIZE - pad,
@@ -717,6 +711,7 @@ async def fetch_radar_layers(
         latest_padded=previous,
         pad=pad,
         padded=[(when, raster) for when, raster in distinct if when >= observed[0].when],
+        reference=reference,
     )
 
 
@@ -992,7 +987,8 @@ def render_radar_frames(
     and how confident.
 
     CPU only, run it in an executor. Encode with satellite.encode_gif /
-    encode_mp4, like the satellite cameras.
+    encode_mp4, like the satellite cameras; render_radar_animation also
+    gives the MP4's in-between frames.
 
     `alerts` should be the *nationwide* avisos a muy corto plazo list (SMN's
     own, with their "geometry" field) — not the per-location one. This
@@ -1009,8 +1005,45 @@ def render_radar_frames(
     rain by the hour's UTC start) on the timeline: the image is useful
     standalone.
     """
+    return render_radar_animation(
+        layers, latitude, longitude, alerts, current_weather, hourly_rain, motion, headline, now, flow
+    )[0]
+
+
+def _source_rasters(layers: RadarLayers) -> list[tuple[datetime, Any] | None]:
+    """Each observed frame's (time, padded infrared) it was cropped from, if known."""
+    sources: list[tuple[datetime, Any] | None] = []
+    for frame_data in layers.frames:
+        earlier = [(when, raster) for when, raster in layers.padded if when <= frame_data.when]
+        sources.append(earlier[-1] if earlier and frame_data.cloud_tops is not None else None)
+    return sources
+
+
+def render_radar_animation(
+    layers: RadarLayers,
+    latitude: float,
+    longitude: float,
+    alerts: list[dict[str, Any]] | None = None,
+    current_weather: dict[str, Any] | None = None,
+    hourly_rain: dict[datetime, int] | None = None,
+    motion: Any | None = None,
+    headline: str | None = None,
+    now: datetime | None = None,
+    flow: Any | None = None,
+    inbetweens: int = 0,
+) -> tuple[list[Any], dict[int, list[Any]]]:
+    """(render_radar_frames' frames, `inbetweens` frames between frame i and i + 1, by i).
+
+    With a `flow`, the frames in between move the clouds along it instead
+    of fading one image into the next (satellite.encode_mp4's default),
+    which at 70-100 km/h shows every cloud twice. Forecast ones are the
+    latest infrared carried to the minutes in between; observed ones carry
+    each image forward and the next one back to meet halfway, then blend
+    them. Without a flow there are none: encode_mp4 fades as usual.
+    """
     from PIL import Image
 
+    from .basemap import CLOUD_OPACITY, OSM_ATTRIBUTION
     from .nowcast import km_per_pixel
     from .satellite import cold_cloud_tops_layer, draw_storm_legend
 
@@ -1021,6 +1054,9 @@ def render_radar_frames(
     origin_x = (center_x - half) * RADAR_TILE_SIZE
     origin_y = (center_y - half) * RADAR_TILE_SIZE
 
+    def clouds_of(raster: Any, side: int = size) -> Any | None:
+        return cold_cloud_tops_layer(raster, side, CLOUD_OPACITY)
+
     # A gap repeats the earlier raster: process each distinct one once.
     processed: dict[int, Any] = {}
     cloud_layers: list[Any | None] = []
@@ -1028,32 +1064,37 @@ def render_radar_frames(
     for frame_data in layers.frames:
         raster = frame_data.cloud_tops
         if raster is not None and id(raster) not in processed:
-            processed[id(raster)] = cold_cloud_tops_layer(raster, size)
+            processed[id(raster)] = clouds_of(raster)
         cloud_layers.append(processed.get(id(raster)) if raster is not None else None)
         timeline.append(_TimelineFrame(frame_data.when, None))
+    observed_count = len(cloud_layers)
 
-    leads = range(RADAR_FORECAST_STEP_MINUTES, RADAR_FORECAST_MINUTES + 1, RADAR_FORECAST_STEP_MINUTES)
-    if (
+    leads = list(range(RADAR_FORECAST_STEP_MINUTES, RADAR_FORECAST_MINUTES + 1, RADAR_FORECAST_STEP_MINUTES))
+    inner = layers.pad // _IR_ZOOM_STEP
+    side = size // _IR_ZOOM_STEP
+    use_flow = (
         flow is not None
         and layers.latest_padded is not None
         and layers.frames
         and flow.east.shape == (layers.latest_padded.height, layers.latest_padded.width)
-    ):
+    )
+
+    def crop_inner(image: Any) -> Any:
+        return image.crop((inner, inner, inner + side, inner + side))
+
+    if use_flow:
         from .motion_field import advect_image
 
         # Each region along its own motion, at the infrared's resolution;
         # then the map's own square, drawn like the observed frames.
         latest = layers.frames[-1].when
-        inner = layers.pad // _IR_ZOOM_STEP
-        side = size // _IR_ZOOM_STEP
         for lead in leads:
-            moved = advect_image(layers.latest_padded, flow, lead).crop((inner, inner, inner + side, inner + side))
-            cloud_layers.append(cold_cloud_tops_layer(moved, size))
+            cloud_layers.append(clouds_of(crop_inner(advect_image(layers.latest_padded, flow, lead))))
             timeline.append(_TimelineFrame(latest + timedelta(minutes=lead), lead))
     elif motion is not None and layers.latest_padded is not None and layers.frames:
         latest = layers.frames[-1].when
         pad = layers.pad
-        padded_layer = cold_cloud_tops_layer(layers.latest_padded, size + 2 * pad)
+        padded_layer = clouds_of(layers.latest_padded, size + 2 * pad)
         east, north = motion.east_north_kmh
         km_px = km_per_pixel(latitude, RADAR_ZOOM)
         for lead in leads:
@@ -1065,6 +1106,38 @@ def render_radar_frames(
                 else None
             )
             timeline.append(_TimelineFrame(latest + timedelta(minutes=lead), lead))
+
+    # The clouds of the frames in between, by the transition's first frame.
+    tween_clouds: dict[int, list[Any | None]] = {}
+    if use_flow and inbetweens > 0:
+        from .motion_field import advect_image
+
+        fractions = [step / (inbetweens + 1) for step in range(1, inbetweens + 1)]
+        sources = _source_rasters(layers)
+        for i in range(observed_count - 1):
+            first, second = sources[i], sources[i + 1]
+            if first is None or second is None or first[1] is second[1]:
+                continue
+            gap = (second[0] - first[0]).total_seconds() / 60
+            tween_clouds[i] = [
+                clouds_of(
+                    crop_inner(
+                        Image.blend(
+                            advect_image(first[1], flow, f * gap),
+                            advect_image(second[1], flow, -(1 - f) * gap),
+                            f,
+                        )
+                    )
+                )
+                for f in fractions
+            ]
+        frame_leads = [0] + leads
+        for j in range(len(leads)):
+            start, stop = frame_leads[j], frame_leads[j + 1]
+            tween_clouds[observed_count - 1 + j] = [
+                clouds_of(crop_inner(advect_image(layers.latest_padded, flow, start + f * (stop - start))))
+                for f in fractions
+            ]
 
     # Always the national outline here, not the province's: this camera is
     # zoomed in tight around one lat/lon (a fixed ~area, no zoom control),
@@ -1079,6 +1152,7 @@ def render_radar_frames(
     )
 
     def draw_panels(frame: Any, index: int) -> None:
+        _draw_attribution(frame, OSM_ATTRIBUTION, bottom=timeline_height)
         if visible_alerts:
             _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
         panel_height = _draw_top_panel(frame, current_weather, headline, motion)
@@ -1095,11 +1169,12 @@ def render_radar_frames(
         size, center_x, center_y, reserved=panels.getchannel("A"), location=(latitude, longitude)
     )
 
-    frames = []
-    for i, clouds in enumerate(cloud_layers):
+    def compose(clouds: Any | None, index: int) -> Any:
         frame = layers.basemap.copy()
         if clouds is not None:
             frame.alpha_composite(clouds)
+        if layers.reference is not None:
+            frame.alpha_composite(layers.reference)
         if rings:
             draw_region_overlay(
                 frame, rings, lambda lat, lon: _deg2pixel(lat, lon, RADAR_ZOOM), origin_x, origin_y
@@ -1109,6 +1184,34 @@ def render_radar_frames(
         if labels_layer is not None:
             frame.alpha_composite(labels_layer)
         _draw_location_pin(frame, latitude, longitude, center_x, center_y)
-        draw_panels(frame, i)
-        frames.append(frame.convert("RGB"))
-    return frames
+        draw_panels(frame, index)
+        return frame.convert("RGB")
+
+    frames = [compose(clouds, i) for i, clouds in enumerate(cloud_layers)]
+    tweens = {
+        i: [
+            # The bar (time, timeline) of whichever real frame is nearer,
+            # like encode_mp4's fades.
+            compose(clouds, i if (step + 1) / (len(between) + 1) < 0.5 else i + 1)
+            for step, clouds in enumerate(between)
+        ]
+        for i, between in tween_clouds.items()
+        if i + 1 < len(frames)
+    }
+    return frames, tweens
+
+
+def _draw_attribution(frame: Any, text: str, bottom: int = 0) -> None:
+    """The map data's credit, small, in the map's bottom right corner."""
+    from PIL import ImageDraw, ImageFont
+
+    try:
+        font = ImageFont.truetype(_FONT_PATH, size=max(8, round(10 * frame.width / 768)))
+    except OSError:
+        return
+    draw = ImageDraw.Draw(frame, "RGBA")
+    left, top, right, bottom_px = draw.textbbox((0, 0), text, font=font)
+    margin = round(4 * frame.width / 768)
+    x = frame.width - margin - (right - left)
+    y = frame.height - bottom - margin - (bottom_px - top)
+    draw.text((x - left, y - top), text, font=font, fill=(220, 220, 220, 170))

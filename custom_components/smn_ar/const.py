@@ -72,28 +72,14 @@ API_GEOREF_PATH: Final = f"{API_PATH_PREFIX}/georef/location"
 # radar camera's attribution). It only covers precipitation radar, not
 # satellite imagery.
 RAINVIEWER_INDEX_URL: Final = "https://api.rainviewer.com/public/weather-maps.json"
-# Basemap tiles so the radar mosaic shows a recognizable map underneath
-# instead of a blank square when there's no precipitation. CARTO's free
-# anonymous basemap CDN was retired (now requires an API key), so this uses
-# OpenStreetMap's standard tile server directly instead — no key needed,
-# but their usage policy requires a proper identifying User-Agent (set in
-# radar.py) and discourages heavy automated use. Volume here is low (9
-# tiles, only fetched lazily when the camera is actually viewed, cached
-# for RADAR_UPDATE_INTERVAL), consistent with light personal-project use.
-BASEMAP_TILE_URL_TEMPLATE: Final = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+# Identifies us to OpenStreetMap's Overpass API, asked once per location
+# for the Radar map's roads and water (see basemap.py). The maps are drawn
+# by the integration itself: no map tiles are fetched.
 BASEMAP_USER_AGENT: Final = (
     "smn-ar-ha-radar/1.0 (+https://github.com/pabloantonelli/smn-ar-ha)"
 )
-# The radar camera's basemap has no place names: the clouds would cover
-# them. radar.py draws its own names (GeoNames, data/ar_localidades.json)
-# on top of everything. Esri's light gray canvas, without its reference
-# (labels) layer; no key needed. CARTO's no-labels tiles now need one.
-RADAR_BASEMAP_TILE_URL_TEMPLATE: Final = (
-    "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
-    "World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
-)
 RADAR_CAMERA_ATTRIBUTION: Final = (
-    "Imagery by NASA GIBS / NOAA GOES-East · Map: Esri, HERE, Garmin, © OpenStreetMap contributors"
+    "Imagery by NASA GIBS / NOAA GOES-East · Map: © OpenStreetMap contributors, geoBoundaries"
     " · Places: GeoNames"
 )
 # Spanish labels for HA condition strings, used to caption the radar

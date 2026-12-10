@@ -34,6 +34,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -44,7 +45,9 @@ from .boundaries import (
     get_province_rings,
     preload_boundaries,
 )
+from .basemap import fetch_osm_features
 from .const import (
+    BASEMAP_USER_AGENT,
     DOMAIN,
     GIBS_ATTRIBUTION,
     RADAR_UPDATE_INTERVAL,
@@ -56,10 +59,10 @@ from .devices import device_info
 from .coordinator import ArgentinaSMNData, ArgentinaSMNDataUpdateCoordinator
 from .alerts_map import build_country_alerts_jpeg
 from .nowcast import MOTION_WIND, SOURCE_SATELLITE, steering_motion
-from .radar import RadarLayers, fetch_radar_layers, measure_infrared, render_radar_frames
+from .radar import RadarLayers, fetch_radar_layers, measure_infrared, radar_view_bbox, render_radar_animation
 from .sensor import next_rain_title
 from .weather import open_meteo_hourly_forecast
-from .satellite import build_region_animation_frames, encode_gif, encode_mp4
+from .satellite import VIDEO_INBETWEENS, build_region_animation_frames, encode_gif, encode_mp4
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,6 +70,11 @@ _LOGGER = logging.getLogger(__name__)
 # infrared gives none (it often doesn't for one refresh: too few cold tops,
 # or the frame pairs disagree).
 _KEEP_INFRARED_MOTION_SECONDS = 30 * 60
+# The Radar map's roads and water (OpenStreetMap, see basemap.py): asked
+# once per location and kept, asked again after this long (roads change),
+# and not before this long after a failed try.
+_OSM_MAX_AGE = timedelta(days=180)
+_OSM_RETRY_SECONDS = 60 * 60
 
 try:
     from homeassistant.helpers.http import KEY_HASS
@@ -180,8 +188,10 @@ class _SMNVideoMixin:
         self.hass.data.setdefault(_VIDEOS_KEY, {})[self.entity_id] = self
         self.async_on_remove(lambda: self.hass.data[_VIDEOS_KEY].pop(self.entity_id, None))
 
-    async def _async_encode_video(self, frames: list[Any]) -> None:
-        video = await self.hass.async_add_executor_job(encode_mp4, frames)
+    async def _async_encode_video(
+        self, frames: list[Any], inbetweens: dict[int, list[Any]] | None = None
+    ) -> None:
+        video = await self.hass.async_add_executor_job(encode_mp4, frames, inbetweens)
         if video:
             self.video = video
             self._video_built_at = dt_util.utcnow()
@@ -337,6 +347,46 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
         self._drawn_motion: Any | None = None
         self._infrared_motion: Any | None = None
         self._infrared_motion_at = 0.0
+        self._osm_store: Store = Store(coordinator.hass, 1, f"{DOMAIN}.radar_map_{config_entry.entry_id}")
+        self._osm: dict[str, Any] | None = None
+        self._osm_loaded = False
+        self._osm_fresh = False
+        self._osm_failed_at: float | None = None
+        self._osm_task: asyncio.Task | None = None
+
+    async def _async_osm_features(self) -> dict[str, Any] | None:
+        """The map's roads and water as kept; asked again in the background if missing or old.
+
+        Overpass can take a minute: the map is drawn without them meanwhile,
+        and again once they arrive.
+        """
+        bbox = [round(v, 3) for v in radar_view_bbox(self._latitude, self._longitude)]
+        if not self._osm_loaded:
+            self._osm_loaded = True
+            stored = await self._osm_store.async_load()
+            if stored and stored.get("bbox") == bbox:
+                self._osm = stored.get("features")
+                fetched = dt_util.parse_datetime(stored.get("fetched") or "")
+                self._osm_fresh = fetched is not None and dt_util.utcnow() - fetched < _OSM_MAX_AGE
+        retry_wait = self._osm_failed_at is not None and time.monotonic() - self._osm_failed_at < _OSM_RETRY_SECONDS
+        if not self._osm_fresh and not retry_wait and (self._osm_task is None or self._osm_task.done()):
+            self._osm_task = self.hass.async_create_background_task(
+                self._async_fetch_osm(bbox), f"{DOMAIN} radar map data"
+            )
+        return self._osm
+
+    async def _async_fetch_osm(self, bbox: list[float]) -> None:
+        features = await fetch_osm_features(async_get_clientsession(self.hass), tuple(bbox), BASEMAP_USER_AGENT)
+        if features is None:
+            self._osm_failed_at = time.monotonic()
+            return
+        self._osm, self._osm_fresh, self._osm_failed_at = features, True, None
+        await self._osm_store.async_save(
+            {"bbox": bbox, "fetched": dt_util.utcnow().isoformat(), "features": features}
+        )
+        # Draw the map again, now with them.
+        self._layers_fetched_at = 0.0
+        self._async_start_refresh()
 
     def _motion(self) -> Any | None:
         """How the forecast frames move the clouds.
@@ -375,7 +425,10 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
         # A minute of slack, so the scheduled refresh always fetches again.
         if self._layers is None or time.monotonic() - self._layers_fetched_at >= RADAR_UPDATE_INTERVAL - 60:
             layers = await fetch_radar_layers(
-                async_get_clientsession(self.hass), self._latitude, self._longitude
+                async_get_clientsession(self.hass),
+                self._latitude,
+                self._longitude,
+                await self._async_osm_features(),
             )
             try:
                 motion, flow = await self.hass.async_add_executor_job(measure_infrared, layers, self._latitude)
@@ -399,25 +452,31 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
             for hour in (open_meteo_hourly_forecast(data.open_meteo_hourly) if data else [])
             if hour.get("precipitation_probability") is not None
         }
-        frames = await self.hass.async_add_executor_job(
-            functools.partial(
-                render_radar_frames,
-                self._layers,
-                self._latitude,
-                self._longitude,
-                alerts,
-                data.current_weather_data if data else None,
-                hourly_rain=hourly_rain,
-                motion=motion,
-                headline=next_rain_title(self.coordinator, self._config_entry),
-                # Each region's own motion, when the clouds' was measured.
-                flow=self._layers.flow if motion is self._layers.motion else None,
-            )
+        render = functools.partial(
+            render_radar_animation,
+            self._layers,
+            self._latitude,
+            self._longitude,
+            alerts,
+            data.current_weather_data if data else None,
+            hourly_rain=hourly_rain,
+            motion=motion,
+            headline=next_rain_title(self.coordinator, self._config_entry),
+            # Each region's own motion, when the clouds' was measured.
+            flow=self._layers.flow if motion is self._layers.motion else None,
         )
+        frames, _ = await self.hass.async_add_executor_job(render)
         image = await self.hass.async_add_executor_job(encode_gif, frames)
-        # The GIF is what a snapshot waits for; the MP4 follows on its own.
-        self.hass.async_create_task(self._async_encode_video(frames))
+        # The GIF is what a snapshot waits for; the MP4, with the frames in
+        # between that move the clouds (several seconds more), follows.
+        self.hass.async_create_task(self._async_encode_radar_video(render))
         return image
+
+    async def _async_encode_radar_video(self, render: Any) -> None:
+        frames, inbetweens = await self.hass.async_add_executor_job(
+            functools.partial(render, inbetweens=VIDEO_INBETWEENS)
+        )
+        await self._async_encode_video(frames, inbetweens)
 
 
 class _SMNSatelliteAnimationCamera(
@@ -620,13 +679,13 @@ class SMNSatelliteProvinceCamera(_SMNSatelliteAnimationCamera):
 class SMNCountryAlertsCamera(_SMNAlertsImageCamera):
     """Map of Argentina with every active short-term warning polygon (SMN's own geometry).
 
-    Static JPEG on an OpenStreetMap basemap, rebuilt in the background like
+    Static JPEG on our own dark map (alerts_map.py), rebuilt in the background like
     the radar camera. Uses the nationwide warning list, not the per-location
     one, so it shows warnings anywhere in the country.
     """
 
     _attr_translation_key = "country_alerts"
-    _attr_attribution = "Avisos: SMN · Mapa: © OpenStreetMap contributors"
+    _attr_attribution = "Avisos: SMN · Mapa: Natural Earth, geoBoundaries"
 
     def __init__(
         self,
@@ -641,6 +700,4 @@ class SMNCountryAlertsCamera(_SMNAlertsImageCamera):
         self._pin = (latitude, longitude)
 
     async def _async_build_image(self, alerts: list[dict[str, Any]]) -> bytes | None:
-        return await build_country_alerts_jpeg(
-            async_get_clientsession(self.hass), alerts, self._pin
-        )
+        return await build_country_alerts_jpeg(alerts, self._pin)

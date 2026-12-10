@@ -194,3 +194,104 @@ def test_camera_redraws_when_the_motion_arrives() -> None:
     camera.coordinator.data = SimpleNamespace(open_meteo_hourly=[hour])
     wind = camera._motion()
     assert wind.source == "viento en 700 hPa" and wind.toward_deg == 90
+
+
+def test_inbetweens_move_the_clouds() -> None:
+    """With a field, the MP4's frames in between carry the clouds there, observed ones too."""
+    import numpy as np
+
+    from custom_components.smn_ar.motion_field import MotionField
+    from custom_components.smn_ar.radar import render_radar_animation
+
+    layers = _layers()
+    # The storm drifts east across the observed frames, as published.
+    ir = layers.latest_padded.width
+    padded = []
+    for i, minutes in enumerate((20, 10, 0)):
+        raster = Image.new("RGBA", (ir, ir), (200, 200, 200, 255))
+        x = 10 + 4 * i
+        raster.paste((255, 0, 0, 255), (x, 20, x + 20, 40))
+        padded.append((LATEST - timedelta(minutes=minutes), raster))
+    inner = (PAD // 8, PAD // 8, PAD // 8 + SIZE // 8, PAD // 8 + SIZE // 8)
+    layers.padded = padded
+    layers.frames = [RadarFrame(when, raster.crop(inner)) for when, raster in padded]
+    layers.latest_padded = padded[-1][1]
+    shape = (ir, ir)
+    flow = MotionField(east=np.full(shape, 50.0), north=np.zeros(shape), km_per_px=2.1, tracked=1, windows=1)
+
+    frames, tweens = render_radar_animation(layers, LAT, LON, flow=flow, now=LATEST, inbetweens=3)
+    assert len(frames) == 3 + FORECAST_FRAMES
+    assert sorted(tweens) == list(range(len(frames) - 1))
+    assert all(len(between) == 3 and between[0].size == frames[0].size for between in tweens.values())
+    # Without asking, none; without a field, none (the MP4 fades instead).
+    assert render_radar_animation(layers, LAT, LON, flow=flow, now=LATEST)[1] == {}
+    motion = Motion(speed_kmh=40, toward_deg=90, source="t")
+    assert render_radar_animation(layers, LAT, LON, motion=motion, now=LATEST, inbetweens=3)[1] == {}
+
+
+def test_own_map_layers() -> None:
+    """The map under the clouds is Grafito's, and the roads go in the lines over them."""
+    from custom_components.smn_ar.basemap import LAND, ROAD
+    from custom_components.smn_ar.radar import _deg2pixel, draw_map_layers
+
+    half = 2
+    origin = ((CENTER[0] - half) * 256, (CENTER[1] - half) * 256)
+    osm = {"roads": [["motorway", [[LON - 0.3, LAT], [LON + 0.3, LAT]]]], "water": [], "rivers": []}
+    base, reference = draw_map_layers(*CENTER, osm)
+    assert base.size == reference.size == (1280, 1280)
+    x, y = _deg2pixel(LAT, LON, 9)
+    x, y = round(x - origin[0]), round(y - origin[1])
+    assert base.getpixel((x, y))[:3] == LAND
+    r, g, b, a = reference.getpixel((x, y))
+    assert a > 150 and abs(r - ROAD[0]) < 30 and abs(b - ROAD[2]) < 30
+    # Without OSM's, still the land and the lines.
+    assert draw_map_layers(*CENTER, None)[0].getpixel((x, y))[:3] == LAND
+
+
+async def test_camera_keeps_the_map_data(hass) -> None:
+    """OSM's roads are asked once, in the background, then come from storage."""
+    import sys
+    from types import ModuleType
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    stub = ModuleType("turbojpeg")
+    stub.TurboJPEG = MagicMock
+    sys.modules.setdefault("turbojpeg", stub)
+    from homeassistant.helpers.storage import Store
+
+    from custom_components.smn_ar.camera import SMNRadarCamera
+
+    def camera() -> SMNRadarCamera:
+        cam = SMNRadarCamera.__new__(SMNRadarCamera)
+        cam.hass = hass
+        cam._latitude, cam._longitude = LAT, LON
+        cam._osm_store = Store(hass, 1, "smn_ar.radar_map_test")
+        cam._osm, cam._osm_loaded, cam._osm_fresh = None, False, False
+        cam._osm_failed_at, cam._osm_task = None, None
+        cam._layers_fetched_at = 1.0
+        cam._async_start_refresh = MagicMock()
+        return cam
+
+    osm = {"roads": [["motorway", [[LON, LAT], [LON + 0.1, LAT]]]], "water": [], "rivers": []}
+    fetch = AsyncMock(return_value=osm)
+    with patch("custom_components.smn_ar.camera.fetch_osm_features", fetch):
+        first = camera()
+        await first._async_osm_features()  # asked in the background
+        await first._osm_task
+        assert first._osm == osm
+        first._async_start_refresh.assert_called_once()  # drawn again with them
+        assert first._layers_fetched_at == 0.0
+
+        again = camera()  # after a restart
+        assert await again._async_osm_features() == osm
+        assert again._osm_task is None
+    fetch.assert_awaited_once()
+
+    failing = AsyncMock(return_value=None)
+    with patch("custom_components.smn_ar.camera.fetch_osm_features", failing):
+        cam = camera()
+        cam._osm_store = Store(hass, 1, "smn_ar.radar_map_other")
+        await cam._async_osm_features()
+        await cam._osm_task
+        await cam._async_osm_features()  # failed a moment ago: not asked again yet
+    failing.assert_awaited_once()

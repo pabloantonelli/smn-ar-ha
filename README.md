@@ -17,7 +17,7 @@ hora por hora, el radar, el satélite y la chance de tormenta.
 | [Open-Meteo](https://open-meteo.com) | Pronóstico hora por hora, y los modelos ECMWF AIFS y UK Met Office para la chance de tormenta y de lluvia mañana |
 | SINARAME y RainViewer | Radar, para ver la lluvia que se acerca |
 | NASA GIBS (GOES-East) | Satélite visible e infrarrojo, para ver las tormentas donde no hay radar |
-| OpenStreetMap y Esri | Los mapas de fondo (el de la cámara Radar es el gris de Esri, sin nombres, para que las nubes no los tapen) |
+| OpenStreetMap, Natural Earth y geoBoundaries | Los mapas de fondo, que dibuja la propia integración: rutas, lagos y ríos de OpenStreetMap en el Radar (se piden una sola vez), costas y países vecinos de Natural Earth en el de avisos, y límites de provincias y departamentos |
 | GeoNames | Los nombres de las localidades sobre el mapa Radar |
 
 Las chances no son las que dan las fuentes tal cual: se calibraron contra un
@@ -99,6 +99,11 @@ que ve el radar, más abajo, puede ir para otro lado que las nubes altas.
 Cada zona del mapa se mueve con su propio rumbo, así un frente que avanza
 por un lado y una tormenta que se va por otro siguen cada uno su camino.
 Si el satélite no alcanza para medirlo, usa el viento en 700 hPa.
+En el video, los cuadros intermedios también mueven las nubes, en vez de
+fundir una imagen con la siguiente, así se ven avanzar suave.
+El mapa de fondo es oscuro, con los límites de provincias y departamentos y
+las rutas principales (como la Circunvalación de Córdoba) encima de las
+nubes, para ubicarse siempre.
 La barra de abajo separa lo observado (blanco) del
 pronóstico (amarillo, con una marca en "ahora"), con la chance de lluvia
 de cada hora debajo; la hora del cuadro que se está viendo se resalta.
@@ -302,7 +307,7 @@ mañana" y del SMN para compararlos.
   puerto local ([README](addons/smn_proxy/README.md)). La integración sólo
   habla con ese proxy.
 - **Las demás fuentes** (Open-Meteo, SINARAME, RainViewer, NASA GIBS,
-  OpenStreetMap, Esri) se consultan directo, sin pasar por el proxy. Todas son
+  OpenStreetMap) se consultan directo, sin pasar por el proxy. Todas son
   gratuitas y no necesitan clave.
 
 ## Créditos

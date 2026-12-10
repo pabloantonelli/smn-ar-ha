@@ -1,7 +1,8 @@
 """Whole-country map of SMN's active short-term warnings (avisos a muy corto plazo).
 
 Same idea as the radar camera's alert polygons, zoomed out to all of
-Argentina: an OpenStreetMap basemap, province borders, and every active
+Argentina: our own dark map (basemap.draw_country_base: Natural Earth,
+bundled, nothing fetched), province borders, and every active
 warning/shortterm polygon nationwide (SMN's own geometry), with the
 configured location pinned. Reuses the region framing/overlay pipeline from
 satellite.py (see the comment at the top of its region section).
@@ -14,11 +15,9 @@ import io
 import logging
 from typing import Any
 
-import aiohttp
-
+from .basemap import OUTSIDE, draw_country_base
 from .boundaries import draw_region_overlay, get_all_province_rings, get_country_rings
-from .const import BASEMAP_TILE_URL_TEMPLATE, BASEMAP_USER_AGENT, SATELLITE_TILE_SIZE
-from .radar import _draw_storm_icon, _fetch_tile
+from .radar import _draw_storm_icon
 from .satellite import (
     _REGION_SUPERSAMPLE,
     _RegionView,
@@ -29,61 +28,24 @@ from .satellite import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# OSM's labels are only legible up to a modest downscale, and zoom 5 already
-# frames the whole country in ~1000 source pixels.
-_BASEMAP_MAX_ZOOM = 5
-# Lighter than the satellite views' darkening: neighboring countries stay
-# readable as geographic context on a basemap.
-_OUTSIDE_DARKEN_ALPHA = 110
-# Dark dashes: the satellite views' light-gray ones vanish on OSM's light map.
-_PROVINCE_LINE = (70, 70, 85, 190)
+# The framing's zoom (the map is drawn, so this only sets its proportions).
+_VIEW_ZOOM = 5
+# Light: the map is dark.
+_PROVINCE_LINE = (200, 204, 212, 170)
 _ALERT_FILL = (230, 30, 30, 70)
 _ALERT_OUTLINE = (210, 20, 20, 255)
 _ARG_TZ = timezone(timedelta(hours=-3))
 
 
-async def _fetch_basemap(session: aiohttp.ClientSession, view: _RegionView) -> Any:
-    from PIL import Image
-
-    size = SATELLITE_TILE_SIZE
-    positions = [
-        (tx, ty)
-        for tx in range(view.tile_x0, view.tile_x1 + 1)
-        for ty in range(view.tile_y0, view.tile_y1 + 1)
-    ]
-    tiles = await asyncio.gather(
-        *(
-            _fetch_tile(
-                session,
-                BASEMAP_TILE_URL_TEMPLATE.format(z=view.zoom, x=tx, y=ty),
-                headers={"User-Agent": BASEMAP_USER_AGENT},
-            )
-            for tx, ty in positions
-        )
-    )
-    mosaic = Image.new(
-        "RGBA",
-        ((view.tile_x1 - view.tile_x0 + 1) * size, (view.tile_y1 - view.tile_y0 + 1) * size),
-        (40, 40, 45, 255),
-    )
-    for (tx, ty), tile in zip(positions, tiles):
-        mosaic.alpha_composite(tile, ((tx - view.tile_x0) * size, (ty - view.tile_y0) * size))
-    ox, oy = view.mosaic_origin
-    return mosaic.crop(
-        (round(view.px0 - ox), round(view.py0 - oy), round(view.px1 - ox), round(view.py1 - oy))
-    )
-
-
 def _render(
-    basemap: Any,
     view: _RegionView,
     alerts: list[dict[str, Any]],
     pin: tuple[float, float],
 ) -> bytes:
     from PIL import Image, ImageDraw
 
-    frame = Image.new("RGBA", view.output_size, (40, 40, 45, 255))
-    frame.paste(basemap.resize(view.content_size, Image.LANCZOS), (view.pad_x, 0))
+    frame = Image.new("RGBA", view.output_size, OUTSIDE + (255,))
+    frame.alpha_composite(draw_country_base(view.output_size, lambda lat, lon: view.to_output(lat, lon)))
 
     ss = _REGION_SUPERSAMPLE
     overlay = Image.new("RGBA", (frame.width * ss, frame.height * ss), (0, 0, 0, 0))
@@ -94,7 +56,7 @@ def _render(
         to_px,
         0,
         0,
-        darken_alpha=_OUTSIDE_DARKEN_ALPHA,
+        darken_alpha=0,  # the map already sets Argentina apart
         subdivision_rings=get_all_province_rings(),
         scale=ss * frame.width / 400,
         subdivision_color=_PROVINCE_LINE,
@@ -142,7 +104,6 @@ def _render(
 
 
 async def build_country_alerts_jpeg(
-    session: aiohttp.ClientSession,
     alerts: list[dict[str, Any]],
     pin: tuple[float, float],
 ) -> bytes | None:
@@ -150,8 +111,5 @@ async def build_country_alerts_jpeg(
     rings = get_country_rings()
     if not rings:
         return None
-    view = _RegionView(rings, layer="", matrix_set="", max_zoom=_BASEMAP_MAX_ZOOM)
-    basemap = await _fetch_basemap(session, view)
-    return await asyncio.get_running_loop().run_in_executor(
-        None, _render, basemap, view, alerts, pin
-    )
+    view = _RegionView(rings, layer="", matrix_set="", max_zoom=_VIEW_ZOOM)
+    return await asyncio.get_running_loop().run_in_executor(None, _render, view, alerts, pin)
