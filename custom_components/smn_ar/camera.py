@@ -55,12 +55,18 @@ from . import devices
 from .devices import device_info
 from .coordinator import ArgentinaSMNData, ArgentinaSMNDataUpdateCoordinator
 from .alerts_map import build_country_alerts_jpeg
-from .radar import RadarLayers, fetch_radar_layers, render_radar_frames
+from .nowcast import MOTION_WIND, SOURCE_SATELLITE, steering_motion
+from .radar import RadarLayers, fetch_radar_layers, infrared_motion, render_radar_frames
 from .sensor import next_rain_title
 from .weather import open_meteo_hourly_forecast
 from .satellite import build_region_animation_frames, encode_gif, encode_mp4
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long the clouds' last measured motion stands in when the latest
+# infrared gives none (it often doesn't for one refresh: too few cold tops,
+# or the frame pairs disagree).
+_KEEP_INFRARED_MOTION_SECONDS = 30 * 60
 
 try:
     from homeassistant.helpers.http import KEY_HASS
@@ -329,10 +335,25 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
         self._layers: RadarLayers | None = None
         self._layers_fetched_at = 0.0
         self._drawn_motion: Any | None = None
+        self._infrared_motion: Any | None = None
+        self._infrared_motion_at = 0.0
 
-    def _nowcast_motion(self) -> Any | None:
+    def _motion(self) -> Any | None:
+        """How the forecast frames move the clouds.
+
+        The clouds' own motion, measured on the infrared around the map (see
+        radar.infrared_motion; the last one, for a while, when the latest
+        frames give none). Without it, the next-rain nowcast's only when it
+        isn't the radar's: the rain can go elsewhere than the cloud tops
+        above it, and the clouds would turn. Last, the 700 hPa wind.
+        """
+        if self._layers is not None and self._layers.motion is not None:
+            return self._layers.motion
         nowcast = self.coordinator.nowcast.data if self.coordinator.nowcast else None
-        return nowcast.motion if nowcast else None
+        if nowcast is not None and nowcast.motion is not None and nowcast.motion.source in (SOURCE_SATELLITE, MOTION_WIND):
+            return nowcast.motion
+        data = self.coordinator.data
+        return steering_motion(data.open_meteo_hourly) if data else None
 
     async def async_added_to_hass(self) -> None:
         """Also redraw when the nowcast's motion arrives or changes.
@@ -347,20 +368,30 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
 
     @callback
     def _handle_nowcast_update(self) -> None:
-        if self._layers is not None and self._nowcast_motion() != self._drawn_motion:
+        if self._layers is not None and self._motion() != self._drawn_motion:
             self._async_start_refresh()
 
     async def _async_build_image(self, alerts: list[dict[str, Any]]) -> bytes | None:
         # A minute of slack, so the scheduled refresh always fetches again.
         if self._layers is None or time.monotonic() - self._layers_fetched_at >= RADAR_UPDATE_INTERVAL - 60:
-            self._layers = await fetch_radar_layers(
+            layers = await fetch_radar_layers(
                 async_get_clientsession(self.hass), self._latitude, self._longitude
             )
+            try:
+                motion = await self.hass.async_add_executor_job(infrared_motion, layers, self._latitude)
+            except Exception:  # noqa: BLE001 - only the forecast frames need it: draw the rest
+                _LOGGER.warning("Error measuring the clouds' motion for the radar forecast", exc_info=True)
+                motion = None
+            now = time.monotonic()
+            if motion is not None:
+                self._infrared_motion, self._infrared_motion_at = motion, now
+            elif now - self._infrared_motion_at <= _KEEP_INFRARED_MOTION_SECONDS:
+                motion = self._infrared_motion
+            layers.motion = motion
+            self._layers = layers
             self._layers_fetched_at = time.monotonic()
         data = self.coordinator.data
-        # The forecast frames move the clouds like the next-rain nowcast
-        # does: its motion (radar, infrared, or the 700 hPa wind).
-        motion = self._nowcast_motion()
+        motion = self._motion()
         self._drawn_motion = motion
         # The chance of rain by hour, as the weather entity gives it.
         hourly_rain = {
