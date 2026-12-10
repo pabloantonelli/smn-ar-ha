@@ -18,6 +18,7 @@ from custom_components.smn_ar.radar import (
     _duration,
     alert_polygons_layer,
     forecast_confidence,
+    infrared_motion,
     place_labels_layer,
     render_radar_frames,
 )
@@ -95,6 +96,26 @@ def test_forecast_frames_follow_the_observed_ones() -> None:
     assert frames[2].getpixel(corner) != frames[-1].getpixel(corner)
 
 
+def test_clouds_move_by_their_own_motion() -> None:
+    """The infrared, not the radar's rain, sets where the forecast slides the clouds."""
+    ir_size = (SIZE + 2 * PAD) // 8
+    padded = []
+    for i in range(6):
+        raster = Image.new("RGBA", (ir_size, ir_size), (100, 100, 100, 255))  # warm gray
+        x = 40 + 2 * i  # drifting east
+        raster.paste((255, 0, 0, 255), (x, 70, x + 25, 95))  # -61 °C
+        padded.append((LATEST - timedelta(minutes=10 * (5 - i)), raster))
+    layers = RadarLayers(*CENTER, basemap=None, frames=[], padded=padded)
+    motion = infrared_motion(layers, LAT)
+    assert motion is not None
+    assert 80 <= motion.toward_deg <= 100  # east
+    assert motion.speed_kmh > 10
+
+
+def test_no_clouds_no_motion() -> None:
+    assert infrared_motion(RadarLayers(*CENTER, basemap=None, frames=[]), LAT) is None
+
+
 def test_no_motion_no_forecast() -> None:
     assert len(render_radar_frames(_layers(), LAT, LON, now=LATEST)) == 3
 
@@ -142,3 +163,9 @@ def test_camera_redraws_when_the_motion_arrives() -> None:
     camera._drawn_motion = motion  # drawn with it: nothing new
     camera._handle_nowcast_update()
     camera._async_start_refresh.assert_called_once()
+
+    # Once the map's own clouds give a motion, the nowcast's (the radar's
+    # rain, here to the S) no longer moves them.
+    camera._layers.motion = Motion(speed_kmh=50, toward_deg=90, source="satélite infrarrojo")
+    camera.coordinator.nowcast.data = SimpleNamespace(motion=Motion(speed_kmh=17, toward_deg=170, source="radar"))
+    assert camera._motion() is camera._layers.motion

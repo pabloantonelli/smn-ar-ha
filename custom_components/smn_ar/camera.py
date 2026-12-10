@@ -55,7 +55,7 @@ from . import devices
 from .devices import device_info
 from .coordinator import ArgentinaSMNData, ArgentinaSMNDataUpdateCoordinator
 from .alerts_map import build_country_alerts_jpeg
-from .radar import RadarLayers, fetch_radar_layers, render_radar_frames
+from .radar import RadarLayers, fetch_radar_layers, infrared_motion, render_radar_frames
 from .sensor import next_rain_title
 from .weather import open_meteo_hourly_forecast
 from .satellite import build_region_animation_frames, encode_gif, encode_mp4
@@ -330,7 +330,15 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
         self._layers_fetched_at = 0.0
         self._drawn_motion: Any | None = None
 
-    def _nowcast_motion(self) -> Any | None:
+    def _motion(self) -> Any | None:
+        """How the forecast frames move the clouds.
+
+        The clouds' own motion, measured on the infrared around the map (see
+        radar.infrared_motion); the next-rain nowcast's (radar, infrared or
+        the 700 hPa wind) when they give none.
+        """
+        if self._layers is not None and self._layers.motion is not None:
+            return self._layers.motion
         nowcast = self.coordinator.nowcast.data if self.coordinator.nowcast else None
         return nowcast.motion if nowcast else None
 
@@ -347,20 +355,20 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
 
     @callback
     def _handle_nowcast_update(self) -> None:
-        if self._layers is not None and self._nowcast_motion() != self._drawn_motion:
+        if self._layers is not None and self._motion() != self._drawn_motion:
             self._async_start_refresh()
 
     async def _async_build_image(self, alerts: list[dict[str, Any]]) -> bytes | None:
         # A minute of slack, so the scheduled refresh always fetches again.
         if self._layers is None or time.monotonic() - self._layers_fetched_at >= RADAR_UPDATE_INTERVAL - 60:
-            self._layers = await fetch_radar_layers(
+            layers = await fetch_radar_layers(
                 async_get_clientsession(self.hass), self._latitude, self._longitude
             )
+            layers.motion = await self.hass.async_add_executor_job(infrared_motion, layers, self._latitude)
+            self._layers = layers
             self._layers_fetched_at = time.monotonic()
         data = self.coordinator.data
-        # The forecast frames move the clouds like the next-rain nowcast
-        # does: its motion (radar, infrared, or the 700 hPa wind).
-        motion = self._nowcast_motion()
+        motion = self._motion()
         self._drawn_motion = motion
         # The chance of rain by hour, as the weather entity gives it.
         hourly_rain = {

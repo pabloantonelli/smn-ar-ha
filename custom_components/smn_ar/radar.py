@@ -24,7 +24,7 @@ import json
 import logging
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -630,9 +630,14 @@ class RadarLayers:
     # more on each side: what slides into view in the forecast frames.
     latest_padded: Any | None = None
     pad: int = 0
+    # Each distinct infrared over that wider square, (time, raster), oldest
+    # first: what infrared_motion measures.
+    padded: list[tuple[datetime, Any]] = field(default_factory=list)
+    # Where the clouds on the map are heading (infrared_motion), once measured.
+    motion: Any | None = None
 
 
-# Forecast frames: the latest infrared slid along the nowcast's motion, up
+# Forecast frames: the latest infrared slid along its own motion, up
 # to RADAR_FORECAST_MINUTES past it. scripts/backtest_ir_extrapolation.py
 # (133 storm situations, Sep-Dec 2026) found it beats leaving the clouds in
 # place at every lead, and still useful at 100-120 min.
@@ -682,6 +687,7 @@ async def fetch_radar_layers(
     inner = (pad // _IR_ZOOM_STEP, pad // _IR_ZOOM_STEP, (pad + size) // _IR_ZOOM_STEP, (pad + size) // _IR_ZOOM_STEP)
     crops: dict[int, Any] = {}
     observed: list[RadarFrame] = []
+    distinct: list[tuple[datetime, Any]] = []
     previous = None
     for when, raster in zip(times, padded):
         if raster is None or raster is previous:
@@ -689,6 +695,7 @@ async def fetch_radar_layers(
                 observed.append(RadarFrame(when, crops[id(raster)]))  # a gap: the earlier image
             continue
         previous = raster
+        distinct.append((when, raster))
         crops[id(raster)] = raster.crop(inner)
         observed.append(RadarFrame(when, crops[id(raster)]))
     # Drop the trailing repeats (not published yet), then keep the newest.
@@ -704,7 +711,52 @@ async def fetch_radar_layers(
         observed,
         latest_padded=previous,
         pad=pad,
+        padded=[(when, raster) for when, raster in distinct if when >= observed[0].when],
     )
+
+
+def infrared_motion(layers: RadarLayers, latitude: float) -> Any | None:
+    """Where the clouds the animation shows are heading (nowcast.Motion), or None.
+
+    Measured on the observed infrared around the map, like the next-rain nowcast
+    measures its frames (nowcast.estimate_motion) and like
+    scripts/backtest_ir_extrapolation.py scored sliding it. Not the
+    nowcast's motion: that one usually comes from the radar, whose rain
+    can go elsewhere than the cloud tops above it (seen live: radar echoes
+    to the S at 17 km/h, high clouds to the E with the 500 hPa wind) — the
+    forecast frames then turned the clouds abruptly.
+
+    CPU only, run it in an executor.
+    """
+    from .nowcast import (
+        _IR_WEAK_COLDNESS,
+        IR_RAIN_COLDNESS,
+        IR_STORM_COLDNESS,
+        SOURCE_SATELLITE,
+        Field,
+        decode_infrared,
+        estimate_motion,
+        km_per_pixel,
+    )
+
+    # The wider square: more clouds to follow than the map's own, and the
+    # same picture the forecast frames slide.
+    times = [when for when, _ in layers.padded]
+    frames = [decode_infrared(raster) for _, raster in layers.padded]
+    if len(frames) < 2:
+        return None
+    size = frames[-1].shape[1]
+    ir_field = Field(
+        source=SOURCE_SATELLITE,
+        times=times,
+        frames=frames,
+        km_per_px=km_per_pixel(latitude, RADAR_ZOOM) * _IR_ZOOM_STEP,
+        location=(size / 2, size / 2),
+        rain=IR_RAIN_COLDNESS,
+        storm=IR_STORM_COLDNESS,
+        weak=_IR_WEAK_COLDNESS,
+    )
+    return estimate_motion(ir_field)
 
 
 # How much to trust a forecast frame, by minutes past the latest image:
@@ -904,8 +956,8 @@ def render_radar_frames(
 ) -> list[Any]:
     """Draw every animation frame (oldest first): layers, then overlays on top.
 
-    With a `motion` (nowcast.Motion: the nowcast's, from the radar, the
-    infrared or the 700 hPa wind), forecast frames follow the observed
+    With a `motion` (nowcast.Motion: the clouds' own, see infrared_motion,
+    or the nowcast's when they give none), forecast frames follow the observed
     ones: the latest infrared slid along it every
     RADAR_FORECAST_STEP_MINUTES, up to RADAR_FORECAST_MINUTES ahead. The
     clouds keep their colors: the bar at the bottom says it's a forecast,
