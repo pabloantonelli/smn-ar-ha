@@ -4,7 +4,8 @@ The camera shows the infrared satellite's cold cloud tops over the last
 RADAR_ANIMATION_FRAMES 10-min slots, as a small map mosaic around a lat/lon,
 with SMN's own active alert zones, town names and a short weather/forecast
 caption on top, then up to RADAR_FORECAST_MINUTES of forecast frames (the
-latest infrared slid along the nowcast's motion). camera.py encodes the frames like the satellite cameras: a GIF as the
+latest infrared slid along the clouds' own motion, see infrared_motion).
+camera.py encodes the frames like the satellite cameras: a GIF as the
 camera image and an MP4 for the dashboard card.
 
 It used to draw the precipitation radar (RainViewer, then SINARAME) too,

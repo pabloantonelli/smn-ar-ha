@@ -147,7 +147,7 @@ def test_camera_redraws_when_the_motion_arrives() -> None:
     from custom_components.smn_ar.camera import SMNRadarCamera
 
     camera = SMNRadarCamera.__new__(SMNRadarCamera)
-    camera.coordinator = SimpleNamespace(nowcast=SimpleNamespace(data=None))
+    camera.coordinator = SimpleNamespace(nowcast=SimpleNamespace(data=None), data=None)
     camera._layers = _layers()
     camera._drawn_motion = None
     camera._async_start_refresh = MagicMock()
@@ -169,3 +169,11 @@ def test_camera_redraws_when_the_motion_arrives() -> None:
     camera._layers.motion = Motion(speed_kmh=50, toward_deg=90, source="satélite infrarrojo")
     camera.coordinator.nowcast.data = SimpleNamespace(motion=Motion(speed_kmh=17, toward_deg=170, source="radar"))
     assert camera._motion() is camera._layers.motion
+
+    # Without it, never the radar's: the 700 hPa wind instead.
+    camera._layers.motion = None
+    assert camera._motion() is None
+    hour = {"when": datetime.now(timezone.utc) - timedelta(minutes=5), "wind_speed_700hpa": 30, "wind_direction_700hpa": 270}
+    camera.coordinator.data = SimpleNamespace(open_meteo_hourly=[hour])
+    wind = camera._motion()
+    assert wind.source == "viento en 700 hPa" and wind.toward_deg == 90
