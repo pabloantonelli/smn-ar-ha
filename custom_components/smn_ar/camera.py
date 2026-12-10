@@ -56,7 +56,7 @@ from .devices import device_info
 from .coordinator import ArgentinaSMNData, ArgentinaSMNDataUpdateCoordinator
 from .alerts_map import build_country_alerts_jpeg
 from .nowcast import MOTION_WIND, SOURCE_SATELLITE, steering_motion
-from .radar import RadarLayers, fetch_radar_layers, infrared_motion, render_radar_frames
+from .radar import RadarLayers, fetch_radar_layers, measure_infrared, render_radar_frames
 from .sensor import next_rain_title
 from .weather import open_meteo_hourly_forecast
 from .satellite import build_region_animation_frames, encode_gif, encode_mp4
@@ -342,7 +342,7 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
         """How the forecast frames move the clouds.
 
         The clouds' own motion, measured on the infrared around the map (see
-        radar.infrared_motion; the last one, for a while, when the latest
+        radar.measure_infrared; the last one, for a while, when the latest
         frames give none). Without it, the next-rain nowcast's only when it
         isn't the radar's: the rain can go elsewhere than the cloud tops
         above it, and the clouds would turn. Last, the 700 hPa wind.
@@ -378,16 +378,16 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
                 async_get_clientsession(self.hass), self._latitude, self._longitude
             )
             try:
-                motion = await self.hass.async_add_executor_job(infrared_motion, layers, self._latitude)
+                motion, flow = await self.hass.async_add_executor_job(measure_infrared, layers, self._latitude)
             except Exception:  # noqa: BLE001 - only the forecast frames need it: draw the rest
                 _LOGGER.warning("Error measuring the clouds' motion for the radar forecast", exc_info=True)
-                motion = None
+                motion = flow = None
             now = time.monotonic()
             if motion is not None:
-                self._infrared_motion, self._infrared_motion_at = motion, now
-            elif now - self._infrared_motion_at <= _KEEP_INFRARED_MOTION_SECONDS:
-                motion = self._infrared_motion
-            layers.motion = motion
+                self._infrared_motion, self._infrared_motion_at = (motion, flow), now
+            elif self._infrared_motion is not None and now - self._infrared_motion_at <= _KEEP_INFRARED_MOTION_SECONDS:
+                motion, flow = self._infrared_motion
+            layers.motion, layers.flow = motion, flow
             self._layers = layers
             self._layers_fetched_at = time.monotonic()
         data = self.coordinator.data
@@ -410,6 +410,8 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
                 hourly_rain=hourly_rain,
                 motion=motion,
                 headline=next_rain_title(self.coordinator, self._config_entry),
+                # Each region's own motion, when the clouds' was measured.
+                flow=self._layers.flow if motion is self._layers.motion else None,
             )
         )
         image = await self.hass.async_add_executor_job(encode_gif, frames)

@@ -96,6 +96,8 @@ El Radar sigue con hasta 2 horas de **pronóstico**. Toma la última imagen
 del satélite y mueve las nubes en la dirección y a la velocidad en que
 vienen avanzando, medido en las mismas imágenes del satélite: la lluvia
 que ve el radar, más abajo, puede ir para otro lado que las nubes altas.
+Cada zona del mapa se mueve con su propio rumbo, así un frente que avanza
+por un lado y una tormenta que se va por otro siguen cada uno su camino.
 Si el satélite no alcanza para medirlo, usa el viento en 700 hPa.
 La barra de abajo separa lo observado (blanco) del
 pronóstico (amarillo, con una marca en "ahora"), con la chance de lluvia
