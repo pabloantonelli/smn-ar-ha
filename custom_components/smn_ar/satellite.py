@@ -774,8 +774,10 @@ async def fetch_cold_cloud_tops_rasters(
     return filled
 
 
-def cold_cloud_tops_layer(raster: Any, size: int) -> Any | None:
+def cold_cloud_tops_layer(raster: Any, size: int, opacity: float = _COLD_TOPS_OPACITY) -> Any | None:
     """Translucent `size`-px layer with only `raster`'s cold cloud tops, or None if none.
+
+    `opacity` is the most opaque they get: the Radar's dark map needs more.
 
     Blurred and masked at the raster's own (coarse) resolution, then scaled
     up: smooth, and much cheaper than doing it at full size.
@@ -792,7 +794,7 @@ def cold_cloud_tops_layer(raster: Any, size: int) -> Any | None:
         .point(
             lambda s: 0
             if s < _COLD_TOPS_MIN_SATURATION
-            else round(min(1, (s - _COLD_TOPS_MIN_SATURATION) / span) * 255 * _COLD_TOPS_OPACITY)
+            else round(min(1, (s - _COLD_TOPS_MIN_SATURATION) / span) * 255 * opacity)
         )
     )
     if mask.getbbox() is None:
@@ -901,8 +903,14 @@ def encode_gif(frames: list[Any], frame_ms: int = 450, hold_last_ms: int = 1500)
     return buffer.getvalue()
 
 
-def encode_mp4(frames: list[Any]) -> bytes | None:
+VIDEO_INBETWEENS = _VIDEO_INBETWEENS
+
+
+def encode_mp4(frames: list[Any], inbetweens: dict[int, list[Any]] | None = None) -> bytes | None:
     """H.264 MP4 of `frames` with crossfaded in-betweens, or None without PyAV.
+
+    `inbetweens` replaces the crossfade between frame i and i + 1 with its
+    own frames (the Radar's, which move the clouds instead), by i.
 
     PyAV ships with Home Assistant itself (its `stream` integration uses
     it), so this adds no dependency in practice; it's imported lazily so a
@@ -925,8 +933,14 @@ def encode_mp4(frames: list[Any]) -> bytes | None:
     bar = min(height, _caption_bar_height(width, len(frames) > 1) + 2)
     bar_box = (0, height - bar, width, height)
     sequence: list[Any] = []
-    for current, following in zip(frames, frames[1:]):
+    inbetweens = inbetweens or {}
+    for index, (current, following) in enumerate(zip(frames, frames[1:])):
         sequence.append(current)
+        if index in inbetweens:
+            sequence.extend(
+                f if f.size == (width, height) else f.crop((0, 0, width, height)) for f in inbetweens[index]
+            )
+            continue
         for step in range(1, _VIDEO_INBETWEENS + 1):
             weight = step / (_VIDEO_INBETWEENS + 1)
             blended = Image.blend(current, following, weight)

@@ -203,7 +203,8 @@ def _trace(shape: tuple[int, int], motion: MotionField, minutes: float, step_min
     y, x = np.mgrid[0:h, 0:w].astype(np.float64)
     px_per_min_x = motion.east / 60 / motion.km_per_px
     px_per_min_y = -motion.north / 60 / motion.km_per_px
-    steps = max(1, math.ceil(minutes / step_minutes))
+    # Negative minutes trace forward: where each pixel's cloud will be.
+    steps = max(1, math.ceil(abs(minutes) / step_minutes))
     dt = minutes / steps
     for _ in range(steps):
         u = _sample(px_per_min_x, x, y)
