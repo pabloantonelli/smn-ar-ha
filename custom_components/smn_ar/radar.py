@@ -647,8 +647,10 @@ class RadarLayers:
 RADAR_FORECAST_MINUTES = 120
 RADAR_FORECAST_STEP_MINUTES = 10
 # How far around the map the latest infrared is fetched, so clouds coming
-# from outside slide in instead of a clear band. 2 h at 60 km/h.
-_FORECAST_PAD_KM = 120
+# from outside slide in instead of a clear band. 2 h at 120 km/h: fronts
+# here often run at 70-100 km/h, and 120 km emptied the upwind corner
+# after about an hour.
+_FORECAST_PAD_KM = 240
 # Extra slots looked back: GIBS publishes 10-40 min late, and the animation
 # keeps RADAR_ANIMATION_FRAMES of the ones that exist.
 _LOOKBACK_EXTRA_SLOTS = 5
