@@ -116,6 +116,23 @@ def test_no_clouds_no_motion() -> None:
     assert infrared_motion(RadarLayers(*CENTER, basemap=None, frames=[]), LAT) is None
 
 
+def test_forecast_frames_follow_each_regions_motion() -> None:
+    import numpy as np
+
+    from custom_components.smn_ar.motion_field import MotionField
+
+    layers = _layers()
+    shape = (layers.latest_padded.height, layers.latest_padded.width)
+    # 40 km/h to the SE everywhere, as a field.
+    flow = MotionField(
+        east=np.full(shape, 28.3), north=np.full(shape, -28.3), km_per_px=2.1, tracked=1, windows=1
+    )
+    frames = render_radar_frames(layers, LAT, LON, flow=flow, now=LATEST)
+    assert len(frames) == 3 + FORECAST_FRAMES
+    corner = (80, 120)
+    assert frames[2].getpixel(corner) != frames[-1].getpixel(corner)
+
+
 def test_no_motion_no_forecast() -> None:
     assert len(render_radar_frames(_layers(), LAT, LON, now=LATEST)) == 3
 

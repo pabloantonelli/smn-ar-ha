@@ -50,6 +50,7 @@ from custom_components.smn_ar.nowcast import (
     estimate_motion,
     km_per_pixel,
 )
+from custom_components.smn_ar.motion_field import advect, estimate_motion_field
 from custom_components.smn_ar.radar import _deg2pixel
 
 ZOOM = GIBS_MAX_ZOOM_INFRARED
@@ -65,6 +66,7 @@ PAST_SLOTS = 8  # what fetch_infrared_field looks back over
 LEADS = list(range(10, 121, 10))
 THRESHOLDS = {"lluvia (-58 °C)": IR_RAIN_COLDNESS, "tormenta (-62 °C)": IR_STORM_COLDNESS}
 SCALES_KM = (20, 40)
+METHODS = ("campo", "desplazado", "quieto")
 
 
 class Tiles:
@@ -236,14 +238,15 @@ async def run_case(tiles: Tiles, name: str, t0: datetime) -> dict | None:
         weak=_IR_WEAK_COLDNESS,
     )
     motion = estimate_motion(field)
-    return {"name": name, "t0": t0, "motion": motion, "last": past[-1][1], "future": future, "km_px": km_px}
+    flow = estimate_motion_field(field, motion)
+    return {"name": name, "t0": t0, "motion": motion, "flow": flow, "last": past[-1][1], "future": future, "km_px": km_px}
 
 
 def evaluate(cases: list[dict]) -> dict:
     results: dict = {}
     for label, threshold in THRESHOLDS.items():
         for group in ("con movimiento", "todos"):
-            for method in ("desplazado", "quieto"):
+            for method in METHODS:
                 for lead in LEADS:
                     results[(label, group, method, lead)] = Score()
     for case in cases:
@@ -256,8 +259,12 @@ def evaluate(cases: list[dict]) -> dict:
             dx = round(east * lead / 60 / case["km_px"])
             dy = round(-north * lead / 60 / case["km_px"])
             moved, valid = shift(case["last"], dx, dy)
+            flowed = moved
+            if case["flow"] is not None:
+                flowed, flow_valid = advect(case["last"], case["flow"], lead)
+                valid = valid & flow_valid  # the same pixels for every method
             for label, threshold in THRESHOLDS.items():
-                for method, forecast in (("desplazado", moved), ("quieto", case["last"])):
+                for method, forecast in (("campo", flowed), ("desplazado", moved), ("quieto", case["last"])):
                     groups = ["todos"] + (["con movimiento"] if motion else [])
                     for group in groups:
                         results[(label, group, method, lead)].add(
@@ -272,15 +279,20 @@ def report(cases: list[dict], results: dict) -> None:
     print(f"\nCasos: {len(cases)}; con movimiento medido: {len(with_motion)}", end="")
     if speeds:
         print(f" (velocidad mediana {speeds[len(speeds) // 2]:.0f} km/h)")
+    flows = [c["flow"] for c in cases if c["flow"] is not None]
+    if flows:
+        tracked = sum(f.tracked for f in flows) / sum(f.windows for f in flows)
+        print(f"Ventanas con movimiento propio: {tracked:.0%}")
     for label in THRESHOLDS:
         for group in ("con movimiento", "todos"):
             print(f"\n== {label}, {group} ==")
-            print("lead | CSI desp  CSI quieto | FSS20 desp quieto | FSS40 desp quieto | útil≥")
+            print("lead | CSI campo desp quieto | FSS20 campo desp quieto | FSS40 campo desp quieto | útil≥")
             for lead in LEADS:
-                m, p = results[(label, group, "desplazado", lead)], results[(label, group, "quieto", lead)]
+                c, m, p = (results[(label, group, method, lead)] for method in METHODS)
                 print(
-                    f"{lead:4d} | {m.csi():8.3f} {p.csi():10.3f} | {m.fss(20):10.3f} {p.fss(20):6.3f}"
-                    f" | {m.fss(40):10.3f} {p.fss(40):6.3f} | {m.useful():.3f}"
+                    f"{lead:4d} | {c.csi():9.3f} {m.csi():.3f} {p.csi():6.3f}"
+                    f" | {c.fss(20):11.3f} {m.fss(20):.3f} {p.fss(20):6.3f}"
+                    f" | {c.fss(40):11.3f} {m.fss(40):.3f} {p.fss(40):6.3f} | {m.useful():.3f}"
                 )
 
 

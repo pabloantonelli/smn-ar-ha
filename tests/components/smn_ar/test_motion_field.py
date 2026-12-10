@@ -1,0 +1,56 @@
+"""A motion that varies across the map."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+
+from custom_components.smn_ar.motion_field import advect, estimate_motion_field
+from custom_components.smn_ar.nowcast import SOURCE_SATELLITE, Field, Motion, estimate_motion
+
+T0 = datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc)
+SIZE = 200
+KM_PX = 2.0
+
+
+def _blob(cx: float, cy: float, radius: float = 10) -> np.ndarray:
+    y, x = np.mgrid[0:SIZE, 0:SIZE]
+    return np.where((x - cx) ** 2 + (y - cy) ** 2 <= radius**2, 60.0, 0.0)
+
+
+def _field(frames: list[np.ndarray]) -> Field:
+    return Field(
+        source=SOURCE_SATELLITE,
+        times=[T0 - timedelta(minutes=10 * (len(frames) - 1 - i)) for i in range(len(frames))],
+        frames=frames,
+        km_per_px=KM_PX,
+        location=(SIZE / 2, SIZE / 2),
+        rain=58,
+        storm=62,
+        weak=40,
+    )
+
+
+def test_two_cells_moving_apart_each_keep_their_own_motion() -> None:
+    """West cell to the E at 36 km/h, east cell to the N at 36 km/h (3 px per 10 min)."""
+    frames = [_blob(40 + 3 * i, 100) + _blob(150, 120 - 3 * i) for i in range(6)]
+    field = _field(frames)
+    motion = estimate_motion(field)
+    flow = estimate_motion_field(field, motion)
+    assert flow is not None and flow.tracked >= 2
+    # Near each cell, its own heading.
+    assert flow.east[100, 55] > abs(flow.north[100, 55])
+    assert flow.north[105, 150] > abs(flow.east[105, 150])
+
+
+def test_uniform_field_is_a_plain_shift() -> None:
+    frame = _blob(100, 100)
+    flow = estimate_motion_field(_field([frame, frame]), Motion(speed_kmh=0, toward_deg=0, source="t"))
+    assert flow is None  # 10 min apart: no pair to measure on
+
+    flow = estimate_motion_field(_field([frame] * 4), Motion(speed_kmh=60, toward_deg=90, source="t"))
+    flow.east[:] = 60.0  # 30 px/h to the E
+    flow.north[:] = 0.0
+    moved, valid = advect(frame, flow, 60)
+    assert moved[100, 130] == 60 and moved[100, 100] == 0
+    assert not valid[:, :25].any() and valid[:, 40:].all()

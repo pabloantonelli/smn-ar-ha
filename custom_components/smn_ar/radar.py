@@ -634,8 +634,10 @@ class RadarLayers:
     # Each distinct infrared over that wider square, (time, raster), oldest
     # first: what infrared_motion measures.
     padded: list[tuple[datetime, Any]] = field(default_factory=list)
-    # Where the clouds on the map are heading (infrared_motion), once measured.
+    # Where the clouds on the map are heading, once measured (measure_infrared):
+    # the area's motion (the banner's arrow) and each region's, over `padded`.
     motion: Any | None = None
+    flow: Any | None = None
 
 
 # Forecast frames: the latest infrared slid along its own motion, up
@@ -719,7 +721,15 @@ async def fetch_radar_layers(
 def infrared_motion(layers: RadarLayers, latitude: float) -> Any | None:
     """Where the clouds the animation shows are heading (nowcast.Motion), or None.
 
-    Measured on the observed infrared around the map, like the next-rain nowcast
+    See measure_infrared, which also gives each region's motion.
+    """
+    return measure_infrared(layers, latitude)[0]
+
+
+def measure_infrared(layers: RadarLayers, latitude: float) -> tuple[Any | None, Any | None]:
+    """(the clouds' motion, nowcast.Motion; each region's, motion_field.MotionField), either None.
+
+    The area's motion is measured on the observed infrared around the map, like the next-rain nowcast
     measures its frames (nowcast.estimate_motion) and like
     scripts/backtest_ir_extrapolation.py scored sliding it. Not the
     nowcast's motion: that one usually comes from the radar, whose rain
@@ -727,8 +737,16 @@ def infrared_motion(layers: RadarLayers, latitude: float) -> Any | None:
     to the S at 17 km/h, high clouds to the E with the 500 hPa wind) — the
     forecast frames then turned the clouds abruptly.
 
+    Each region's motion (motion_field.estimate_motion_field) is what the
+    forecast frames follow: big systems don't move as a block.
+    scripts/backtest_ir_extrapolation.py (143 situations, Sep-Dec 2026):
+    storms located within ~20 km 0.63 vs 0.60 at 60 min, 0.48 vs 0.44 at
+    120 min. It also works where the area's motion can't be measured (cells
+    heading different ways); the arrow then shows the field's average.
+
     CPU only, run it in an executor.
     """
+    from .motion_field import estimate_motion_field, mean_motion
     from .nowcast import (
         _IR_WEAK_COLDNESS,
         IR_RAIN_COLDNESS,
@@ -745,7 +763,7 @@ def infrared_motion(layers: RadarLayers, latitude: float) -> Any | None:
     times = [when for when, _ in layers.padded]
     frames = [decode_infrared(raster) for _, raster in layers.padded]
     if len(frames) < 2:
-        return None
+        return None, None
     size = frames[-1].shape[1]
     ir_field = Field(
         source=SOURCE_SATELLITE,
@@ -757,7 +775,11 @@ def infrared_motion(layers: RadarLayers, latitude: float) -> Any | None:
         storm=IR_STORM_COLDNESS,
         weak=_IR_WEAK_COLDNESS,
     )
-    return estimate_motion(ir_field)
+    motion = estimate_motion(ir_field)
+    flow = estimate_motion_field(ir_field, motion)
+    if motion is None and flow is not None:
+        motion = mean_motion(flow, SOURCE_SATELLITE)
+    return motion, flow
 
 
 # How much to trust a forecast frame, by minutes past the latest image:
@@ -954,13 +976,16 @@ def render_radar_frames(
     motion: Any | None = None,
     headline: str | None = None,
     now: datetime | None = None,
+    flow: Any | None = None,
 ) -> list[Any]:
     """Draw every animation frame (oldest first): layers, then overlays on top.
 
-    With a `motion` (nowcast.Motion: the clouds' own, see infrared_motion,
-    or the nowcast's when they give none), forecast frames follow the observed
-    ones: the latest infrared slid along it every
-    RADAR_FORECAST_STEP_MINUTES, up to RADAR_FORECAST_MINUTES ahead. The
+    With a `flow` (motion_field.MotionField over layers.latest_padded, see
+    measure_infrared), forecast frames follow the observed ones: the
+    latest infrared carried along each region's motion every
+    RADAR_FORECAST_STEP_MINUTES, up to RADAR_FORECAST_MINUTES ahead.
+    Without one, a `motion` (nowcast.Motion: the clouds' own, or a
+    fallback) slides it as a block. `motion` is also the banner's arrow. The
     clouds keep their colors: the bar at the bottom says it's a forecast,
     and how confident.
 
@@ -1005,13 +1030,31 @@ def render_radar_frames(
         cloud_layers.append(processed.get(id(raster)) if raster is not None else None)
         timeline.append(_TimelineFrame(frame_data.when, None))
 
-    if motion is not None and layers.latest_padded is not None and layers.frames:
+    leads = range(RADAR_FORECAST_STEP_MINUTES, RADAR_FORECAST_MINUTES + 1, RADAR_FORECAST_STEP_MINUTES)
+    if (
+        flow is not None
+        and layers.latest_padded is not None
+        and layers.frames
+        and flow.east.shape == (layers.latest_padded.height, layers.latest_padded.width)
+    ):
+        from .motion_field import advect_image
+
+        # Each region along its own motion, at the infrared's resolution;
+        # then the map's own square, drawn like the observed frames.
+        latest = layers.frames[-1].when
+        inner = layers.pad // _IR_ZOOM_STEP
+        side = size // _IR_ZOOM_STEP
+        for lead in leads:
+            moved = advect_image(layers.latest_padded, flow, lead).crop((inner, inner, inner + side, inner + side))
+            cloud_layers.append(cold_cloud_tops_layer(moved, size))
+            timeline.append(_TimelineFrame(latest + timedelta(minutes=lead), lead))
+    elif motion is not None and layers.latest_padded is not None and layers.frames:
         latest = layers.frames[-1].when
         pad = layers.pad
         padded_layer = cold_cloud_tops_layer(layers.latest_padded, size + 2 * pad)
         east, north = motion.east_north_kmh
         km_px = km_per_pixel(latitude, RADAR_ZOOM)
-        for lead in range(RADAR_FORECAST_STEP_MINUTES, RADAR_FORECAST_MINUTES + 1, RADAR_FORECAST_STEP_MINUTES):
+        for lead in leads:
             dx = round(east * lead / 60 / km_px)
             dy = round(-north * lead / 60 / km_px)
             cloud_layers.append(
