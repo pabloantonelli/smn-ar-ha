@@ -1010,13 +1010,11 @@ def render_radar_frames(
     )[0]
 
 
-def _source_rasters(layers: RadarLayers) -> list[tuple[datetime, Any] | None]:
-    """Each observed frame's (time, padded infrared) it was cropped from, if known."""
-    sources: list[tuple[datetime, Any] | None] = []
-    for frame_data in layers.frames:
-        earlier = [(when, raster) for when, raster in layers.padded if when <= frame_data.when]
-        sources.append(earlier[-1] if earlier and frame_data.cloud_tops is not None else None)
-    return sources
+def _bracketing_rasters(layers: RadarLayers, when: datetime) -> tuple[tuple[datetime, Any], tuple[datetime, Any]] | None:
+    """The distinct padded infrared at or just before `when`, and at or just after it."""
+    before = [item for item in layers.padded if item[0] <= when]
+    after = [item for item in layers.padded if item[0] >= when]
+    return (before[-1], after[0]) if before and after else None
 
 
 def render_radar_animation(
@@ -1107,35 +1105,49 @@ def render_radar_animation(
             )
             timeline.append(_TimelineFrame(latest + timedelta(minutes=lead), lead))
 
+    def observed_at(when: datetime) -> Any | None:
+        """The padded infrared at `when`, between two published ones: each carried to it, blended."""
+        from .motion_field import advect_image
+
+        bracket = _bracketing_rasters(layers, when)
+        if bracket is None:
+            return None
+        (first_at, first), (second_at, second) = bracket
+        if first is second:
+            return first
+        span = (second_at - first_at).total_seconds() / 60
+        weight = (when - first_at).total_seconds() / 60 / span
+        return Image.blend(
+            advect_image(first, flow, weight * span), advect_image(second, flow, -(1 - weight) * span), weight
+        )
+
+    if use_flow:
+        # A slot GIBS skipped repeats the earlier image: the clouds would
+        # stop, then jump. Halfway between its neighbors instead.
+        published = {when for when, _ in layers.padded}
+        for i, frame_data in enumerate(layers.frames):
+            if frame_data.cloud_tops is not None and frame_data.when not in published:
+                between = observed_at(frame_data.when)
+                if between is not None:
+                    cloud_layers[i] = clouds_of(crop_inner(between))
+
     # The clouds of the frames in between, by the transition's first frame.
     tween_clouds: dict[int, list[Any | None]] = {}
     if use_flow and inbetweens > 0:
         from .motion_field import advect_image
 
         fractions = [step / (inbetweens + 1) for step in range(1, inbetweens + 1)]
-        sources = _source_rasters(layers)
         for i in range(observed_count - 1):
-            first, second = sources[i], sources[i + 1]
-            if first is None or second is None or first[1] is second[1]:
+            start, stop = layers.frames[i].when, layers.frames[i + 1].when
+            between = [observed_at(start + (stop - start) * f) for f in fractions]
+            if any(raster is None for raster in between):
                 continue
-            gap = (second[0] - first[0]).total_seconds() / 60
-            tween_clouds[i] = [
-                clouds_of(
-                    crop_inner(
-                        Image.blend(
-                            advect_image(first[1], flow, f * gap),
-                            advect_image(second[1], flow, -(1 - f) * gap),
-                            f,
-                        )
-                    )
-                )
-                for f in fractions
-            ]
+            tween_clouds[i] = [clouds_of(crop_inner(raster)) for raster in between]
         frame_leads = [0] + leads
         for j in range(len(leads)):
-            start, stop = frame_leads[j], frame_leads[j + 1]
+            start_lead, stop_lead = frame_leads[j], frame_leads[j + 1]
             tween_clouds[observed_count - 1 + j] = [
-                clouds_of(crop_inner(advect_image(layers.latest_padded, flow, start + f * (stop - start))))
+                clouds_of(crop_inner(advect_image(layers.latest_padded, flow, start_lead + f * (stop_lead - start_lead))))
                 for f in fractions
             ]
 

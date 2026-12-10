@@ -54,3 +54,26 @@ def test_uniform_field_is_a_plain_shift() -> None:
     moved, valid = advect(frame, flow, 60)
     assert moved[100, 130] == 60 and moved[100, 100] == 0
     assert not valid[:, :25].any() and valid[:, 40:].all()
+
+
+def test_advect_image_moves_by_fractions_of_a_pixel() -> None:
+    """The video's frames in between: a cloud moves a bit each, not in whole-pixel jerks."""
+    import numpy as np
+    from PIL import Image
+
+    from custom_components.smn_ar.motion_field import MotionField, advect_image
+
+    pixels = np.zeros((20, 40, 4), np.uint8)
+    pixels[8:12, 10:14] = (255, 0, 0, 255)
+    image = Image.fromarray(pixels, "RGBA")
+    shape = (20, 40)
+    # One pixel every 10 minutes, to the east.
+    field = MotionField(east=np.full(shape, 6.0), north=np.zeros(shape), km_per_px=1.0, tracked=1, windows=1)
+
+    def centroid(img: Image.Image) -> float:
+        red = np.asarray(img)[..., 0].astype(float)
+        return float((red.sum(0) * np.arange(red.shape[1])).sum() / red.sum())
+
+    positions = [centroid(advect_image(image, field, minutes)) for minutes in (0, 2.5, 5, 7.5, 10)]
+    steps = np.diff(positions)
+    assert np.allclose(steps, 0.25, atol=0.05)

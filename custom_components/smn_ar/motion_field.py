@@ -191,8 +191,8 @@ def _sample(array: Any, x: Any, y: Any) -> Any:
     return top * (1 - fy) + bottom * fy
 
 
-def _trace(shape: tuple[int, int], motion: MotionField, minutes: float, step_minutes: float) -> tuple[Any, Any, Any]:
-    """(row, column of where each pixel's cloud was `minutes` earlier, mask of those inside the frame).
+def _trace_float(shape: tuple[int, int], motion: MotionField, minutes: float, step_minutes: float) -> tuple[Any, Any, Any]:
+    """(row, column of where each pixel's cloud was `minutes` earlier, as floats; mask of those inside the frame).
 
     Backward: each pixel looks where its cloud was, one step at a time
     along the motion found there.
@@ -203,14 +203,25 @@ def _trace(shape: tuple[int, int], motion: MotionField, minutes: float, step_min
     y, x = np.mgrid[0:h, 0:w].astype(np.float64)
     px_per_min_x = motion.east / 60 / motion.km_per_px
     px_per_min_y = -motion.north / 60 / motion.km_per_px
+    # Whole steps, then what's left: the same path for every lead, so the
+    # video's frames in between don't wobble as the step size changes.
     # Negative minutes trace forward: where each pixel's cloud will be.
-    steps = max(1, math.ceil(abs(minutes) / step_minutes))
-    dt = minutes / steps
-    for _ in range(steps):
+    sign = 1 if minutes >= 0 else -1
+    whole, rest = divmod(abs(minutes), step_minutes)
+    for dt in [sign * step_minutes] * int(whole) + ([sign * rest] if rest > 1e-9 else []):
         u = _sample(px_per_min_x, x, y)
         v = _sample(px_per_min_y, x, y)
         x, y = x - u * dt, y - v * dt
     valid = (x >= 0) & (x <= w - 1) & (y >= 0) & (y <= h - 1)
+    return y, x, valid
+
+
+def _trace(shape: tuple[int, int], motion: MotionField, minutes: float, step_minutes: float) -> tuple[Any, Any, Any]:
+    """_trace_float, rounded to whole pixels."""
+    import numpy as np
+
+    h, w = shape
+    y, x, valid = _trace_float(shape, motion, minutes, step_minutes)
     xi = np.clip(np.rint(x).astype(int), 0, w - 1)
     yi = np.clip(np.rint(y).astype(int), 0, h - 1)
     return yi, xi, valid
@@ -225,15 +236,20 @@ def advect(frame: Any, motion: MotionField, minutes: float, step_minutes: float 
 
 
 def advect_image(image: Any, motion: MotionField, minutes: float, step_minutes: float = 10) -> Any:
-    """A PIL image carried `minutes` ahead along the field; transparent where nothing came from."""
+    """A PIL image carried `minutes` ahead along the field; transparent where nothing came from.
+
+    Sampled between pixels (bilinear), not rounded to whole ones: the
+    video's frames in between move the clouds a fraction of a pixel each,
+    and rounding made them advance in jerks.
+    """
     import numpy as np
     from PIL import Image
 
-    pixels = np.asarray(image.convert("RGBA"))
-    yi, xi, valid = _trace(pixels.shape[:2], motion, minutes, step_minutes)
-    moved = pixels[yi, xi]
+    pixels = np.asarray(image.convert("RGBA")).astype(np.float64)
+    y, x, valid = _trace_float(pixels.shape[:2], motion, minutes, step_minutes)
+    moved = np.stack([_sample(pixels[..., c], x, y) for c in range(4)], axis=-1)
     moved[~valid] = 0
-    return Image.fromarray(moved, "RGBA")
+    return Image.fromarray(np.clip(np.rint(moved), 0, 255).astype(np.uint8), "RGBA")
 
 
 def mean_motion(motion: MotionField, source: str) -> Motion:
