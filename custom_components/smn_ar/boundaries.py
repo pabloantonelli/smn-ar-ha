@@ -53,7 +53,7 @@ def _load_provinces() -> dict[str, list[list[tuple[float, float]]]]:
         with open(_DATA_PATH, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as err:
-        _LOGGER.warning("Could not load bundled province boundaries: %s", err)
+        _LOGGER.warning("No se pudieron leer los límites de provincias incluidos: %s", err)
         return {}
 
     provinces: dict[str, list[list[tuple[float, float]]]] = {}
@@ -120,7 +120,7 @@ def _load_departments() -> dict[str, list[list[tuple[float, float]]]]:
         with open(_DEPARTMENTS_DATA_PATH, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as err:
-        _LOGGER.warning("Could not load bundled department boundaries: %s", err)
+        _LOGGER.warning("No se pudieron leer los límites de departamentos incluidos: %s", err)
         return {}
 
     by_province: dict[str, list[list[tuple[float, float]]]] = {}

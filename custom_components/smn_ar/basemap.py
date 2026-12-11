@@ -89,7 +89,7 @@ async def fetch_osm_features(
             resp.raise_for_status()
             payload = await resp.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
-        _LOGGER.warning("Couldn't get the map's roads and water from OpenStreetMap: %s", err)
+        _LOGGER.warning("No se pudieron bajar las rutas y el agua del mapa desde OpenStreetMap: %s", err)
         return None
     return await asyncio.get_running_loop().run_in_executor(None, parse_osm_elements, payload.get("elements") or [])
 
@@ -279,7 +279,7 @@ def _natural_earth() -> dict[str, Any]:
         with open(_NE_PATH, encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, ValueError):
-        _LOGGER.warning("Couldn't load the bundled map data (%s)", _NE_PATH)
+        _LOGGER.warning("No se pudieron leer los datos del mapa incluidos (%s)", _NE_PATH)
         return {}
 
 

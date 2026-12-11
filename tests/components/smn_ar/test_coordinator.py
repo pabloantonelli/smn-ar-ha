@@ -162,3 +162,39 @@ async def test_open_meteo_hours_carry_the_models_rain() -> None:
     data._session = MagicMock(get=failing)
     await data._fetch_open_meteo_hourly()
     assert [h["precipitation_aifs"] for h in data.open_meteo_hourly] == [None, 0.5]
+
+
+async def test_a_hung_proxy_doesnt_break_the_whole_refresh() -> None:
+    """A timeout used to escape the per-endpoint handlers and fail every entity."""
+    data = ArgentinaSMNData.__new__(ArgentinaSMNData)
+    data.current_weather_data = {"temperature": 20}
+    data._get_json = AsyncMock(side_effect=asyncio.TimeoutError())
+    await data._fetch_current_weather("10823")
+    assert data.current_weather_data == {"temperature": 20}
+
+
+def test_proxy_errors_are_explained_in_spanish() -> None:
+    from custom_components.smn_ar.coordinator import describe_proxy_error
+
+    url = "http://localhost:6942"
+    assert "no respondió" in describe_proxy_error(asyncio.TimeoutError(), url)
+    assert "sesión" in describe_proxy_error(_http_error(503), url)
+    assert "conectarse con el SMN" in describe_proxy_error(_http_error(502), url)
+    refused = aiohttp.ClientConnectorError(MagicMock(), OSError(111, "refused"))
+    assert "SMN Proxy" in describe_proxy_error(refused, url)
+
+
+async def test_proxy_failure_is_logged_once_then_its_recovery(caplog) -> None:
+    data = ArgentinaSMNData.__new__(ArgentinaSMNData)
+    data._proxy_url = "http://localhost:6942"
+    data._proxy_problem = None
+    ok = MagicMock(raise_for_status=MagicMock(), json=AsyncMock(return_value={"ok": 1}))
+    data._session = MagicMock(get=AsyncMock(side_effect=[_http_error(503), _http_error(503), ok]))
+    caplog.set_level("INFO")
+    for _ in range(2):
+        with pytest.raises(aiohttp.ClientResponseError):
+            await data._get_json("/weather")
+    assert await data._get_json("/weather") == {"ok": 1}
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "Falla el proxy" in warnings[0].getMessage()
+    assert any("volvió a responder" in r.getMessage() for r in caplog.records)

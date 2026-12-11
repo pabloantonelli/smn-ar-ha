@@ -1,5 +1,5 @@
 name: "SMN Proxy"
-version: "0.2.0"
+version: "0.3.0"
 slug: "smn_proxy"
 description: >-
   Resuelve el challenge de Cloudflare de smn.gob.ar con un navegador headless,
@@ -9,9 +9,13 @@ url: "https://github.com/pabloantonelli/smn-ar-ha"
 arch:
   - amd64
   - aarch64
-init: false
+# Docker's init reaps the processes a crashed Chromium leaves orphaned.
+init: true
 startup: services
 boot: auto
+# The Supervisor restarts the add-on when this stops answering 200 (the
+# proxy answers 503 when it isn't working, see server._health).
+watchdog: "http://[HOST]:[PORT:6942]/smn/health"
 ports:
   6942/tcp: 6942
 ports_description:

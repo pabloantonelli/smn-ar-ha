@@ -150,7 +150,7 @@ async def _fetch_tile(
                 tile_bytes = await resp.read()
         return Image.open(io.BytesIO(tile_bytes)).convert("RGBA")
     except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as err:
-        _LOGGER.debug("Error fetching GIBS tile %s: %s", url, err)
+        _LOGGER.debug("No se pudo bajar el mosaico de GIBS %s: %s", url, err)
         return None
 
 
@@ -383,8 +383,8 @@ def paint_storm_cores(raster: Any) -> Any:
     return Image.fromarray(pixels, "RGBA")
 
 
-def draw_storm_legend(frame: Any, top: int = 0) -> None:
-    """The STORM_LEGEND key in the top-right corner, `top` px down.
+def draw_storm_legend(frame: Any, top: int = 0, rows: list[tuple[tuple[int, int, int], str]] | None = None) -> None:
+    """The STORM_LEGEND key (or `rows`) in the top-right corner, `top` px down.
 
     GIBS' Band13 tiles come pre-colored; their colors are mapped back to
     temperatures with the published colormap (nowcast._IR_PALETTE), so each
@@ -402,13 +402,14 @@ def draw_storm_legend(frame: Any, top: int = 0) -> None:
     padding = round(_scaled(10, scale, 8, 20))
     row_height = swatch + round(_scaled(6, scale, 5, 12))
 
-    label_widths = [draw.textlength(label, font=font) for _, label in STORM_LEGEND]
+    rows = rows or STORM_LEGEND
+    label_widths = [draw.textlength(label, font=font) for _, label in rows]
     box_width = swatch + gap + max(label_widths) + 2 * padding
-    box_height = len(STORM_LEGEND) * row_height + padding
+    box_height = len(rows) * row_height + padding
 
     x0, y0 = frame.width - box_width, top
     draw.rectangle([(x0, y0), (frame.width, y0 + box_height)], fill=(0, 0, 0, 165))
-    for i, (color, label) in enumerate(STORM_LEGEND):
+    for i, (color, label) in enumerate(rows):
         row_y = y0 + padding // 2 + i * row_height
         draw.rectangle(
             [(x0 + padding, row_y), (x0 + padding + swatch, row_y + swatch)],
@@ -804,6 +805,124 @@ def cold_cloud_tops_layer(raster: Any, size: int, opacity: float = _COLD_TOPS_OP
     return layer
 
 
+# Thin clouds layer for the radar camera: the clouds GIBS draws in grays
+# (warmer than -20 °C, the colored ones are always clouds), so the map
+# isn't empty on a cloudy day without rain. In the grays the level is the
+# temperature (Clean_Longwave_Infrared_Window_Band.xml: 197 at -19 °C, 114
+# at +13 °C, 50 at +38 °C, about 2.6 per °C). From _THIN_CLOUDS_START_LEVEL
+# (+3 °C: hot ground is far darker) they fade in up to
+# _THIN_CLOUDS_FULL_LEVEL (-16 °C). On a cold night the ground itself gets
+# near +3 °C: the start is then kept _THIN_CLOUDS_GROUND_MARGIN levels
+# above the warmest ground in view.
+#
+# Low clouds are as warm as the ground somewhere else, so a fixed level
+# can't find them (tried: the whole map turned gray, the sierras as dark
+# patches). They're found against each pixel's clear ground at the same
+# time of day instead (clear_ground_levels): colder than it by
+# _LOW_CLOUDS_MARGIN_LEVELS, fading in over _LOW_CLOUDS_RANGE_LEVELS more.
+# Checked against SACO's METARs: overcast at 1100 m (2026-12-11 16:30Z)
+# was 26 °C colder than its clear ground, CAVOK (2026-12-10 23:30Z) 3.5 °C.
+# Low clouds at night, under an inversion, can be as warm as the ground and
+# are still missed.
+THIN_CLOUDS_COLOR = (228, 232, 238)
+THIN_CLOUDS_LEGEND = (THIN_CLOUDS_COLOR, "Nubes bajas o finas")
+_THIN_CLOUDS_START_LEVEL = 140
+_THIN_CLOUDS_FULL_LEVEL = 190
+_THIN_CLOUDS_GROUND_MARGIN = 20
+_THIN_CLOUDS_GROUND_PERCENTILE = 2
+_THIN_CLOUDS_OPACITY = 0.4
+_THIN_CLOUDS_BLUR_RADIUS = 2  # at the radar's output size
+_LOW_CLOUDS_MARGIN_LEVELS = 15  # about 6 °C
+_LOW_CLOUDS_RANGE_LEVELS = 20
+# Low clouds at this share of the thin ones' opacity: a fainter veil, so an
+# overcast day doesn't cover the map and the higher clouds stand out on it.
+_LOW_CLOUDS_SHARE = 0.5
+# The clear ground: same time on CLEAR_GROUND_DAYS earlier days, the
+# warmest-but-a-little (a percentile, so one odd image doesn't decide).
+CLEAR_GROUND_DAYS = 7
+_CLEAR_GROUND_PERCENTILE = 10
+
+
+def _gray_levels(raster: Any) -> tuple[Any, Any, Any]:
+    """(level, is gray, is transparent) per pixel of a Band13 raster."""
+    import numpy as np
+
+    pixels = np.asarray(raster.convert("RGBA")).astype(np.int16)
+    rgb = pixels[..., :3]
+    gray = (np.abs(rgb[..., 0] - rgb[..., 1]) < 8) & (np.abs(rgb[..., 1] - rgb[..., 2]) < 8)
+    return rgb.mean(axis=2), gray, pixels[..., 3] == 0
+
+
+def clear_ground_levels(rasters: list[Any]) -> Any | None:
+    """Each pixel's gray level with a clear sky, from same-size `rasters` of earlier days; or None.
+
+    Colored (cold) pixels and missing ones count as the coldest gray, so
+    they never pass for ground: where it was cloudy every day there's no
+    ground, and no low clouds are drawn there.
+    """
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    rasters = [r for r in rasters if r is not None]
+    if not rasters or any(r.size != rasters[0].size for r in rasters):
+        return None
+    stack = []
+    for raster in rasters:
+        level, gray, missing = _gray_levels(raster)
+        stack.append(np.where(gray & ~missing, level, 255))
+    ground = np.percentile(np.stack(stack), _CLEAR_GROUND_PERCENTILE, axis=0)
+    smoothed = Image.fromarray(np.clip(ground, 0, 255).astype(np.uint8), "L").filter(ImageFilter.GaussianBlur(1.5))
+    return np.asarray(smoothed).astype(np.float32)
+
+
+def thin_clouds_start_level(raster: Any) -> float:
+    """The gray level `raster`'s thin clouds start at (see _THIN_CLOUDS_START_LEVEL)."""
+    import numpy as np
+
+    level, gray, missing = _gray_levels(raster)
+    gray &= ~missing
+    if not gray.any():
+        return _THIN_CLOUDS_START_LEVEL
+    ground = float(np.percentile(level[gray], _THIN_CLOUDS_GROUND_PERCENTILE))
+    return min(_THIN_CLOUDS_FULL_LEVEL - 10, max(_THIN_CLOUDS_START_LEVEL, ground + _THIN_CLOUDS_GROUND_MARGIN))
+
+
+def thin_clouds_layer(
+    raster: Any,
+    size: int,
+    opacity: float = _THIN_CLOUDS_OPACITY,
+    start_level: float | None = None,
+    ground: Any | None = None,
+) -> Any | None:
+    """Faint white `size`-px layer with every cloud in `raster`, or None if none.
+
+    Drawn under cold_cloud_tops_layer: the colored tops cover it. Pass the
+    same `start_level` (thin_clouds_start_level) for every frame of an
+    animation, or the clouds would flicker as the ground warms. With
+    `ground` (clear_ground_levels, same size as `raster`) the low clouds
+    are drawn too.
+    """
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    start = thin_clouds_start_level(raster) if start_level is None else start_level
+    level, gray, missing = _gray_levels(raster)
+    ramp = np.clip((level - start) / max(1.0, _THIN_CLOUDS_FULL_LEVEL - start), 0, 1)
+    if ground is not None and ground.shape == level.shape:
+        low = np.clip((level - ground - _LOW_CLOUDS_MARGIN_LEVELS) / _LOW_CLOUDS_RANGE_LEVELS, 0, 1)
+        ramp = np.maximum(ramp, low * _LOW_CLOUDS_SHARE)
+    ramp[~gray] = 1.0
+    ramp[missing] = 0
+    mask = Image.fromarray(np.round(ramp * 255 * opacity).astype(np.uint8), "L").filter(
+        ImageFilter.GaussianBlur(radius=_THIN_CLOUDS_BLUR_RADIUS * raster.width / size)
+    )
+    if mask.getbbox() is None:
+        return None
+    layer = Image.new("RGBA", (size, size), (*THIN_CLOUDS_COLOR, 0))
+    layer.putalpha(mask.resize((size, size), Image.BICUBIC))
+    return layer
+
+
 async def build_region_animation_frames(
     session: aiohttp.ClientSession,
     rings: list[list[tuple[float, float]]],
@@ -824,7 +943,7 @@ async def build_region_animation_frames(
     view = _region_view_for(rings, force_infrared)
     latest_time = await _resolve_latest_frame_time(session, view.layer, view.matrix_set)
     if latest_time is None:
-        _LOGGER.warning("No recent GIBS frame found for layer %s", view.layer)
+        _LOGGER.warning("No hay ninguna imagen reciente de GIBS para la capa %s", view.layer)
         return None
     times = _recent_frame_times(
         latest_time, SATELLITE_ANIMATION_FRAMES + SATELLITE_ANIMATION_LOOKBACK_BUFFER
@@ -919,7 +1038,7 @@ def encode_mp4(frames: list[Any], inbetweens: dict[int, list[Any]] | None = None
     try:
         import av
     except ImportError:
-        _LOGGER.warning("PyAV not available, satellite video cameras won't have an image")
+        _LOGGER.warning("Falta PyAV: las cámaras de video del satélite no van a tener imagen")
         return None
     from PIL import Image
 

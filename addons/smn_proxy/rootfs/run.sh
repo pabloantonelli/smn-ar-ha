@@ -17,4 +17,12 @@ export CACHE_DIR="/data/cache"
 mkdir -p "$CACHE_DIR"
 
 cd /app
-exec python3 -m smn_proxy.server
+set +e
+# The proxy exits on its own when it stays broken (see server._watchdog_loop):
+# start it again here, so it recovers even with the Supervisor's watchdog off.
+while true; do
+    python3 -m smn_proxy.server
+    code=$?
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] AVISO El proxy se detuvo (código $code); se vuelve a iniciar en 10 s"
+    sleep 10
+done

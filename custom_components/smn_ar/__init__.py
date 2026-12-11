@@ -129,7 +129,7 @@ def _fix_duplicated_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
         new_entity_id = f"{reg_entry.domain}.{object_id[len(slug) + 1:]}"
         if registry.async_get(new_entity_id):
             continue
-        _LOGGER.info("Renaming %s to %s", reg_entry.entity_id, new_entity_id)
+        _LOGGER.info("Renombrando %s a %s", reg_entry.entity_id, new_entity_id)
         registry.async_update_entity(reg_entry.entity_id, new_entity_id=new_entity_id)
 
 
@@ -165,15 +165,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if hass.data.get(DOMAIN):
                     config_entry_id = next(iter(hass.data[DOMAIN]))
                 else:
-                    _LOGGER.error("No SMN integration configured")
+                    _LOGGER.error("No hay ninguna integración del SMN configurada")
                     return {"active_alerts": [], "max_severity": "info", "area_id": None}
 
             # Get coordinator
             coordinator = hass.data[DOMAIN].get(config_entry_id)
             if not coordinator:
                 _LOGGER.warning(
-                    "Invalid config_entry_id: %s. Use the integration's config entry ID, not location ID. "
-                    "Leave empty to use the default integration.",
+                    "config_entry_id inválido: %s. Usá el ID de la entrada de la integración, no el de la localidad, "
+                    "o dejalo vacío para usar la integración por defecto.",
                     config_entry_id
                 )
                 return {"active_alerts": [], "max_severity": "info", "area_id": None}
@@ -181,7 +181,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Parse and return alerts
             result = _parse_alerts(coordinator.data.alerts)
             _LOGGER.info(
-                "Alerts service called: found %d active alerts with max severity '%s'",
+                "Servicio de alertas: %d alertas vigentes, la más grave de nivel '%s'",
                 len(result.get("active_alerts", [])),
                 result.get("max_severity", "info")
             )
@@ -203,7 +203,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             # Get token manager from first available coordinator
             if not hass.data.get(DOMAIN):
-                _LOGGER.error("No SMN integration configured. Set up integration first.")
+                _LOGGER.error("No hay ninguna integración del SMN configurada: configurala primero.")
                 return {"active_alerts": [], "max_severity": "info", "area_id": None}
 
             # Get first coordinator to access token manager
@@ -215,12 +215,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 data = await coordinator._smn_data._get_json(
                     f"{API_ALERT_PATH}/{location_id}"
                 )
-                _LOGGER.info("Fetching alerts for location ID: %s", location_id)
+                _LOGGER.info("Buscando alertas para la localidad %s", location_id)
 
                 # Parse and return alerts
                 result = _parse_alerts(data)
                 _LOGGER.info(
-                    "Fetched alerts for location %s: %d active alerts with max severity '%s'",
+                    "Alertas de la localidad %s: %d vigentes, la más grave de nivel '%s'",
                     location_id,
                     len(result.get("active_alerts", [])),
                     result.get("max_severity", "info")
@@ -228,7 +228,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return result
 
             except Exception as err:
-                _LOGGER.error("Error fetching alerts for location %s: %s", location_id, err)
+                _LOGGER.error("No se pudieron obtener las alertas de la localidad %s: %s", location_id, err)
                 return {"active_alerts": [], "max_severity": "info", "area_id": None, "error": str(err)}
 
         hass.services.async_register(
