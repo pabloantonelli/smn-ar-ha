@@ -43,11 +43,11 @@ async def async_validate_location(
     # Argentina bounds approximately: lat -55 to -22, lon -73 to -53
     if not (-55 <= latitude <= -22):
         _LOGGER.warning(
-            "Latitude %s is outside Argentina bounds (-55 to -22)", latitude
+            "La latitud %s está fuera de Argentina (-55 a -22)", latitude
         )
     if not (-73 <= longitude <= -53):
         _LOGGER.warning(
-            "Longitude %s is outside Argentina bounds (-73 to -53)", longitude
+            "La longitud %s está fuera de Argentina (-73 a -53)", longitude
         )
 
     return None
@@ -78,7 +78,7 @@ class ArgentinaSMNConfigFlow(ConfigFlow, domain=DOMAIN):
         # Check existing entries
         existing_entries = self._async_current_entries()
         _LOGGER.debug(
-            "Checking uniqueness for lat=%s, lon=%s. Found %d existing entries",
+            "Revisando si lat=%s, lon=%s ya está configurada: hay %d entradas",
             latitude,
             longitude,
             len(existing_entries),
@@ -89,7 +89,7 @@ class ArgentinaSMNConfigFlow(ConfigFlow, domain=DOMAIN):
             entry_lon = entry.data.get(CONF_LONGITUDE)
 
             _LOGGER.debug(
-                "Checking entry: %s (lat=%s, lon=%s)",
+                "Revisando la entrada %s (lat=%s, lon=%s)",
                 entry.title,
                 entry_lat,
                 entry_lon,
@@ -102,14 +102,14 @@ class ArgentinaSMNConfigFlow(ConfigFlow, domain=DOMAIN):
                     and abs(entry_lon - longitude) < COORD_TOLERANCE
                 ):
                     _LOGGER.warning(
-                        "Location matches existing entry: %s (lat=%s, lon=%s)",
+                        "La ubicación coincide con la entrada %s (lat=%s, lon=%s)",
                         entry.title,
                         entry_lat,
                         entry_lon,
                     )
                     return (False, entry.title)
 
-        _LOGGER.debug("Location is unique, allowing setup")
+        _LOGGER.debug("La ubicación es nueva: se puede configurar")
         return (True, None)
 
     async def async_step_user(
@@ -136,7 +136,7 @@ class ArgentinaSMNConfigFlow(ConfigFlow, domain=DOMAIN):
                 if not is_unique:
                     errors["base"] = "already_configured"
                     _LOGGER.warning(
-                        "Location %s, %s is already configured as '%s'",
+                        "La ubicación %s, %s ya está configurada como '%s'",
                         latitude,
                         longitude,
                         existing_title,

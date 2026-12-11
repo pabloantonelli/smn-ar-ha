@@ -1,7 +1,9 @@
 """The "Radar" camera: storm clouds around the location, plus the radar tile helpers.
 
-The camera shows the infrared satellite's cold cloud tops over the last
-RADAR_ANIMATION_FRAMES 10-min slots, as a small map mosaic around a lat/lon,
+The camera shows the infrared satellite's cold cloud tops, over a faint
+white layer with the rest of the clouds, low ones included
+(satellite.thin_clouds_layer, clear_ground_levels), for
+the last RADAR_ANIMATION_FRAMES 10-min slots, as a small map mosaic around a lat/lon,
 with SMN's own active alert zones, town names and a short weather/forecast
 caption on top, then up to RADAR_FORECAST_MINUTES of forecast frames (the
 latest infrared slid along the clouds' own motion, see infrared_motion).
@@ -209,7 +211,7 @@ def _load_places() -> list[tuple[str, float, float, int]]:
         with open(_PLACES_PATH, encoding="utf-8") as f:
             return [tuple(place) for place in json.load(f)["places"]]
     except (OSError, ValueError, KeyError) as err:
-        _LOGGER.warning("Could not load the place names (%s): %s", _PLACES_PATH, err)
+        _LOGGER.warning("No se pudieron leer los nombres de localidades (%s): %s", _PLACES_PATH, err)
         return []
 
 
@@ -407,7 +409,7 @@ def _draw_alert_caption(frame: Any, alerts: list[dict[str, Any]], bottom: int = 
         # DejaVuSans is bundled with this integration specifically for that.
         font = ImageFont.truetype(_FONT_PATH, size=round(15 * frame.width / 768))
     except OSError:
-        _LOGGER.warning("Bundled font not found at %s, falling back to default", _FONT_PATH)
+        _LOGGER.warning("No se encontró la tipografía incluida en %s; se usa la de por defecto", _FONT_PATH)
         try:
             font = ImageFont.load_default(size=16)
         except TypeError:
@@ -570,7 +572,7 @@ async def _fetch_tile(
             tile_bytes = await resp.read()
         return Image.open(io.BytesIO(tile_bytes)).convert("RGBA")
     except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as err:
-        _LOGGER.debug("Error fetching tile %s: %s", url, err)
+        _LOGGER.debug("No se pudo bajar el mosaico %s: %s", url, err)
         return Image.new("RGBA", (RADAR_TILE_SIZE, RADAR_TILE_SIZE), (0, 0, 0, 0))
 
 
@@ -603,6 +605,9 @@ class RadarLayers:
     flow: Any | None = None
     # The map's lines over the clouds (basemap.draw_radar_reference).
     reference: Any | None = None
+    # Each pixel of `latest_padded` with a clear sky (satellite.clear_ground_levels):
+    # what the low clouds are told from.
+    ground: Any | None = None
 
 
 # Forecast frames: the latest infrared slid along its own motion, up
@@ -620,6 +625,34 @@ _FORECAST_PAD_KM = 240
 # keeps RADAR_ANIMATION_FRAMES of the ones that exist.
 _LOOKBACK_EXTRA_SLOTS = 5
 _IR_ZOOM_STEP = 8  # radar map pixels per GIBS infrared pixel (zoom 9 vs 6)
+# The clear ground, by (center_x, center_y, half-hour slot): fetched once
+# per half hour, not on every camera refresh.
+_GROUND_SLOT_MINUTES = 30
+_ground_cache: dict[tuple[int, int, datetime], Any] = {}
+
+
+async def _fetch_clear_ground(
+    session: aiohttp.ClientSession, center_x: int, center_y: int, origin_x: float, origin_y: float, size: int, when: datetime
+) -> Any | None:
+    """satellite.clear_ground_levels for the padded square at `when`'s time of day, cached."""
+    from .satellite import CLEAR_GROUND_DAYS, clear_ground_levels, fetch_cold_cloud_tops_rasters
+
+    slot = when.replace(minute=when.minute // _GROUND_SLOT_MINUTES * _GROUND_SLOT_MINUTES, second=0, microsecond=0)
+    key = (center_x, center_y, slot)
+    if key in _ground_cache:
+        return _ground_cache[key]
+    times = [slot - timedelta(days=days) for days in range(CLEAR_GROUND_DAYS, 0, -1)]
+    rasters = await fetch_cold_cloud_tops_rasters(session, origin_x, origin_y, size, RADAR_ZOOM, times)
+    # A missing day comes back as the previous one: keep each image once.
+    distinct = list({id(raster): raster for raster in rasters if raster is not None}.values())
+    ground = (
+        await asyncio.get_running_loop().run_in_executor(None, clear_ground_levels, distinct)
+        if len(distinct) >= 3
+        else None
+    )
+    _ground_cache.clear()
+    _ground_cache[key] = ground
+    return ground
 
 
 def radar_view_bbox(latitude: float, longitude: float, margin_deg: float = 0.1) -> tuple[float, float, float, float]:
@@ -703,6 +736,20 @@ async def fetch_radar_layers(
     observed = observed[-RADAR_ANIMATION_FRAMES:]
     if not observed:
         observed = [RadarFrame(when, None) for when in times[-RADAR_ANIMATION_FRAMES:]]
+    ground = None
+    if previous is not None:
+        try:
+            ground = await _fetch_clear_ground(
+                session,
+                center_x,
+                center_y,
+                (center_x - half) * RADAR_TILE_SIZE - pad,
+                (center_y - half) * RADAR_TILE_SIZE - pad,
+                size + 2 * pad,
+                distinct[-1][0],
+            )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin el suelo despejado para las nubes bajas: %s", err)
     return RadarLayers(
         center_x,
         center_y,
@@ -712,6 +759,7 @@ async def fetch_radar_layers(
         pad=pad,
         padded=[(when, raster) for when, raster in distinct if when >= observed[0].when],
         reference=reference,
+        ground=ground,
     )
 
 
@@ -1043,7 +1091,14 @@ def render_radar_animation(
 
     from .basemap import CLOUD_OPACITY, OSM_ATTRIBUTION
     from .nowcast import km_per_pixel
-    from .satellite import cold_cloud_tops_layer, draw_storm_legend
+    from .satellite import (
+        STORM_LEGEND,
+        THIN_CLOUDS_LEGEND,
+        cold_cloud_tops_layer,
+        draw_storm_legend,
+        thin_clouds_layer,
+        thin_clouds_start_level,
+    )
 
     now = now or datetime.now(timezone.utc)
     center_x, center_y = layers.center_x, layers.center_y
@@ -1052,8 +1107,29 @@ def render_radar_animation(
     origin_x = (center_x - half) * RADAR_TILE_SIZE
     origin_y = (center_y - half) * RADAR_TILE_SIZE
 
+    # One start for the whole video, from the latest image: see thin_clouds_layer.
+    thin_start = thin_clouds_start_level(layers.latest_padded) if layers.latest_padded is not None else None
+
+    def ground_for(raster: Any) -> Any | None:
+        """layers.ground for `raster`: the padded square, or the map's own inside it."""
+        ground = layers.ground
+        if ground is None:
+            return None
+        if raster.size == (ground.shape[1], ground.shape[0]):
+            return ground
+        inner_px = layers.pad // _IR_ZOOM_STEP
+        if raster.size == (size // _IR_ZOOM_STEP,) * 2:
+            return ground[inner_px : inner_px + raster.height, inner_px : inner_px + raster.width]
+        return None
+
     def clouds_of(raster: Any, side: int = size) -> Any | None:
-        return cold_cloud_tops_layer(raster, side, CLOUD_OPACITY)
+        """The thin and low clouds, with the cold tops' colors over them."""
+        thin = thin_clouds_layer(raster, side, start_level=thin_start, ground=ground_for(raster))
+        cold = cold_cloud_tops_layer(raster, side, CLOUD_OPACITY)
+        if thin is None or cold is None:
+            return thin or cold
+        thin.alpha_composite(cold)
+        return thin
 
     # A gap repeats the earlier raster: process each distinct one once.
     processed: dict[int, Any] = {}
@@ -1168,8 +1244,8 @@ def render_radar_animation(
         if visible_alerts:
             _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
         panel_height = _draw_top_panel(frame, current_weather, headline, motion)
-        # Always there, even without cold tops: then the map has none of its colors.
-        draw_storm_legend(frame, panel_height)
+        # Always there, even without clouds: then the map has none of its colors.
+        draw_storm_legend(frame, panel_height, [THIN_CLOUDS_LEGEND, *STORM_LEGEND])
         if timeline:
             _draw_timeline(frame, timeline, index, now, hourly_rain)
 

@@ -857,7 +857,7 @@ async def _fetch_png(session: aiohttp.ClientSession, url: str) -> Any | None:
             data = await response.read()
         return Image.open(io.BytesIO(data))
     except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as err:
-        _LOGGER.debug("Error fetching %s: %s", url, err)
+        _LOGGER.debug("No se pudo bajar %s: %s", url, err)
         return None
 
 
@@ -945,7 +945,7 @@ class ClutterMaps:
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError) as err:
-            _LOGGER.warning("Couldn't read the radar clutter maps, learning them again: %s", err)
+            _LOGGER.warning("No se pudieron leer los mapas de ecos fijos del radar; se vuelven a aprender: %s", err)
 
     def save(self, path: str) -> None:
         """Write them out if they changed (blocking: run it in an executor)."""
@@ -1077,7 +1077,7 @@ async def fetch_sinarame_field(
     complete = [i for i, (_, _, ok) in enumerate(infrared) if ok]
     if not complete:
         # Unfiltered, interference would read as rain: better the next source.
-        _LOGGER.debug("No infrared to filter SINARAME's %s with, skipping it", radar_id)
+        _LOGGER.debug("No hay infrarrojo para filtrar el radar %s de SINARAME; se saltea", radar_id)
         return None
     frames = [(image, infrared[min(complete, key=lambda j: abs(j - i))][0]) for i, (_, image) in enumerate(available)]
 

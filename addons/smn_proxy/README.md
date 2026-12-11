@@ -12,8 +12,39 @@ que lidiar con eso.
   forecast, sun, georef/location/{id}, georef/location/coord (antes
   siempre 401 sin sesión real), warning/alert, warning/shortterm,
   warning/heat|cold.
-- `GET /smn/health` → estado de la sesión (`session_ready`, cantidad de
-  cookies, timestamp del último refresh).
+- `GET /smn/health` → estado de la sesión (`session_ready`, edad de la
+  sesión, fallas seguidas al renovarla, último error y `status` en
+  palabras). Responde **503** cuando el proxy no está funcionando.
+
+## Se recupera solo
+
+Muy de vez en cuando el navegador se colgaba y el proxy quedaba trabado
+hasta reiniciarlo a mano. Ahora:
+
+- Cada renovación de la sesión tiene un límite de 150 s. Si el navegador
+  se cuelga, se cierra a la fuerza y se reintenta en 1, 2, 5 y 10 min, sin
+  esperar la vuelta siguiente de 20 min.
+- Si el SMN rechaza la sesión (401/403), se pide una nueva enseguida.
+- Si el SMN no responde o falla, se manda la última respuesta buena (de
+  hasta 6 h), así la integración no da error por un corte corto.
+- Cada vez que abre el navegador lo hace limpio: con su propia carpeta de
+  perfil, que se borra al terminar, y cerrando lo que haya quedado de una
+  vez anterior. El 2026-12-11 la pestaña del navegador se cerró de golpe
+  y después Chromium no volvió a arrancar hasta reiniciar el add-on a mano.
+- Si la renovación falla 3 veces seguidas, o el proxy sigue sin funcionar
+  20 min, se reinicia solo (`run.sh` lo vuelve a iniciar). Cada falla deja
+  en el log cuánta memoria y /tmp quedaba libre, para entender la causa.
+- El add-on declara un `watchdog` para el Supervisor. Con la opción
+  **Watchdog** activada en la página del add-on, Home Assistant también lo
+  reinicia cuando `/smn/health` deja de responder.
+
+## Logs
+
+En español y uno por cada cosa que pasa: renovaciones de sesión, fallas
+del SMN (DNS, sin internet, rechazos) y cuándo se mandó una respuesta
+guardada en lugar de la del SMN. Cada hora deja un resumen ("Última hora:
+42 pedidos, 30 de la caché, 12 del SMN; 3 renovaciones de sesión; sesión
+actual de hace 5 min"). Con `log_level: debug` se ve también cada pedido.
 
 ## Por qué este proxy no sirve mapas/radar/satélite de SMN
 

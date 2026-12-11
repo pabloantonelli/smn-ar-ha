@@ -54,28 +54,28 @@ def format_condition(condition: dict | None, sun_is_up: bool = True) -> str:
     """
     # Handle None or missing condition
     if not condition or not isinstance(condition, dict):
-        _LOGGER.debug("format_condition: No valid condition dict, returning default")
+        _LOGGER.debug("format_condition: sin condición válida, se usa la de por defecto")
         return ATTR_CONDITION_SUNNY if sun_is_up else ATTR_CONDITION_CLEAR_NIGHT
 
     # Get weather ID (required)
     weather_id = condition.get("id")
     if weather_id is None:
-        _LOGGER.debug("format_condition: Weather dict has no 'id' field: %s", condition)
+        _LOGGER.debug("format_condition: el estado del tiempo no tiene 'id': %s", condition)
         return ATTR_CONDITION_SUNNY if sun_is_up else ATTR_CONDITION_CLEAR_NIGHT
 
     # Map ID to HA condition
     ha_condition = CONDITION_ID_MAP.get(weather_id)
     if not ha_condition:
-        _LOGGER.debug("format_condition: Unknown weather ID: %s", weather_id)
+        _LOGGER.debug("format_condition: código de tiempo desconocido: %s", weather_id)
         return ATTR_CONDITION_SUNNY if sun_is_up else ATTR_CONDITION_CLEAR_NIGHT
 
     # Special handling: Current weather endpoint uses day IDs even at night
     # Convert sunny (ID 3) to clear-night if sun is down
     if ha_condition == ATTR_CONDITION_SUNNY and not sun_is_up:
-        _LOGGER.debug("format_condition: Converted ID %s from sunny to clear-night (sun down)", weather_id)
+        _LOGGER.debug("format_condition: código %s pasa de soleado a despejado de noche (ya se puso el sol)", weather_id)
         return ATTR_CONDITION_CLEAR_NIGHT
 
-    _LOGGER.debug("format_condition: Mapped ID %s to %s", weather_id, ha_condition)
+    _LOGGER.debug("format_condition: código %s → %s", weather_id, ha_condition)
     return ha_condition
 
 
@@ -249,7 +249,7 @@ class ArgentinaSMNWeather(
             if is_daily:
                 # Daily forecast has temp_max and temp_min
                 weather_obj = item.get("weather")
-                _LOGGER.info("Daily forecast for %s - weather: %s", item.get("date"), weather_obj)
+                _LOGGER.info("Pronóstico diario de %s - tiempo: %s", item.get("date"), weather_obj)
                 forecast = Forecast(
                     datetime=self._parse_datetime(item.get("date")),
                     native_temperature=item.get("temp_max"),
@@ -259,7 +259,7 @@ class ArgentinaSMNWeather(
             else:
                 # Hourly forecast has individual period data
                 weather_obj = item.get("weather")
-                _LOGGER.info("Hourly forecast for %s - weather: %s", item.get("datetime"), weather_obj)
+                _LOGGER.info("Pronóstico por hora de %s - tiempo: %s", item.get("datetime"), weather_obj)
                 rain_prob_range = item.get("rain_prob_range")
                 precipitation_probability = (
                     max(rain_prob_range) if rain_prob_range else None

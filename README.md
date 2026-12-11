@@ -85,12 +85,18 @@ según lo fría que está su parte de arriba:
 
 | Color | Qué significa |
 |---|---|
+| Blanco tenue (solo en el Radar) | Nubes bajas o finas, sin lluvia |
 | Celeste a azul | Nubes sin lluvia |
 | Verde | Nubes espesas |
 | Amarillo | Chubascos posibles |
 | Naranja | Tormenta débil |
 | Rojo | Tormenta |
 | Violeta | Tormenta fuerte |
+
+Las nubes bajas están tan tibias como el suelo, así que se encuentran
+comparando cada punto con cómo se ve despejado a la misma hora en los
+últimos 7 días: si está bastante más frío, hay una nube. De noche, con
+nubes muy bajas, pueden pasar desapercibidas.
 
 El Radar sigue con hasta 2 horas de **pronóstico**. Toma la última imagen
 del satélite y mueve las nubes en la dirección y a la velocidad en que

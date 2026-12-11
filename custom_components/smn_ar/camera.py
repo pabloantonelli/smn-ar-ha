@@ -282,7 +282,7 @@ class _SMNAlertsImageCamera(CoordinatorEntity[ArgentinaSMNDataUpdateCoordinator]
             try:
                 image = await self._async_build_image(alerts)
             except Exception as err:  # noqa: BLE001
-                _LOGGER.error("Error building %s image: %s", self.entity_id, err, exc_info=True)
+                _LOGGER.error("Error al armar la imagen de %s: %s", self.entity_id, err, exc_info=True)
                 return
             if not image:
                 return
@@ -305,7 +305,7 @@ class _SMNAlertsImageCamera(CoordinatorEntity[ArgentinaSMNDataUpdateCoordinator]
             try:
                 await asyncio.wait_for(asyncio.shield(task), _FRESH_IMAGE_WAIT)
             except TimeoutError:
-                _LOGGER.debug("%s rebuild still running, serving the previous frame", self.entity_id)
+                _LOGGER.debug("%s todavía se está armando; se muestra la imagen anterior", self.entity_id)
         return self._image
 
 
@@ -433,7 +433,7 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
             try:
                 motion, flow = await self.hass.async_add_executor_job(measure_infrared, layers, self._latitude)
             except Exception:  # noqa: BLE001 - only the forecast frames need it: draw the rest
-                _LOGGER.warning("Error measuring the clouds' motion for the radar forecast", exc_info=True)
+                _LOGGER.warning("Error al medir el movimiento de las nubes para el pronóstico del radar", exc_info=True)
                 motion = flow = None
             now = time.monotonic()
             if motion is not None:
@@ -551,12 +551,12 @@ class _SMNSatelliteAnimationCamera(
                 self.async_write_ha_state()
             elif not self._image:
                 _LOGGER.warning(
-                    "No satellite animation available yet for %s (GIBS fetch failed)",
+                    "Todavía no hay animación del satélite para %s (falló la descarga de GIBS)",
                     self.entity_id or self._attr_unique_id,
                 )
         except Exception as err:  # noqa: BLE001
             _LOGGER.error(
-                "Error building animation for %s: %s", self._attr_unique_id, err, exc_info=True
+                "Error al armar la animación de %s: %s", self._attr_unique_id, err, exc_info=True
             )
         finally:
             self._refreshing = False
@@ -664,7 +664,7 @@ class SMNSatelliteProvinceCamera(_SMNSatelliteAnimationCamera):
         province = (current_weather or {}).get("province")
         rings = get_province_rings(province) if province else None
         if not rings:
-            _LOGGER.debug("No matching province outline yet for %r, skipping refresh", province)
+            _LOGGER.debug("Todavía no hay contorno de provincia para %r; no se actualiza", province)
             return None
         return await build_region_animation_frames(
             async_get_clientsession(self.hass),

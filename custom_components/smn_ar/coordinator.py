@@ -89,6 +89,31 @@ def _aviso_expired(alert: dict[str, Any], now: datetime) -> bool:
         return False
 
 
+# How long the proxy gets per request; it retries the SMN once itself (up
+# to 2 × 15 s) and answers from its cache when the SMN fails, so slower
+# means it's stuck.
+PROXY_TIMEOUT_SECONDS = 40
+
+
+def describe_proxy_error(err: BaseException, proxy_url: str) -> str:
+    """What went wrong talking to the smn-proxy add-on, in plain Spanish."""
+    if isinstance(err, asyncio.TimeoutError):
+        return f"el proxy no respondió en {PROXY_TIMEOUT_SECONDS} s (puede estar trabado; se reinicia solo)"
+    if isinstance(err, aiohttp.ClientConnectorError):
+        return f"no hay nada escuchando en {proxy_url}: ¿está iniciado el complemento SMN Proxy?"
+    if isinstance(err, aiohttp.ContentTypeError):
+        return "el proxy respondió algo que no es JSON"
+    if isinstance(err, aiohttp.ClientResponseError):
+        if err.status == 503:
+            return "el proxy todavía no tiene sesión con el SMN (está arrancando o renovándola)"
+        if err.status == 502:
+            return "el proxy no pudo conectarse con el SMN (¿sin internet o el SMN caído?)"
+        if err.status in (401, 403):
+            return f"el SMN rechazó la sesión del proxy ({err.status}); el proxy pide una nueva solo"
+        return f"el proxy respondió {err.status}"
+    return f"{type(err).__name__}: {err}"
+
+
 class ArgentinaSMNData:
     """Fetches and holds SMN data, via the local smn-proxy add-on.
 
@@ -128,6 +153,8 @@ class ArgentinaSMNData:
         # AIFS and UKMO rain per hour, 5 days (see OPEN_METEO_MODELS).
         self.open_meteo_models: list[dict[str, Any]] = []
         self._last_full_fetch: float | None = None
+        # Why the proxy last failed, while it keeps failing (see _get_json).
+        self._proxy_problem: str | None = None
 
     @property
     def location_id(self) -> str | None:
@@ -138,12 +165,33 @@ class ArgentinaSMNData:
         return f"{self._proxy_url}{path}"
 
     async def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        """GET a JSON path from the proxy."""
+        """GET a JSON path from the proxy.
+
+        A failure is logged once, in plain words (describe_proxy_error),
+        when the proxy starts failing, and again when it's back; in between
+        only at debug level, so a long outage doesn't flood the log. A 404
+        isn't a failure: SMN answers it when there's nothing (no avisos).
+        """
         url = self._url(path)
-        async with async_timeout.timeout(10):
-            response = await self._session.get(url, params=params)
-            response.raise_for_status()
-            return await response.json()
+        try:
+            async with async_timeout.timeout(PROXY_TIMEOUT_SECONDS):
+                response = await self._session.get(url, params=params)
+                response.raise_for_status()
+                data = await response.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            if isinstance(err, aiohttp.ClientResponseError) and err.status == 404:
+                raise
+            problem = describe_proxy_error(err, self._proxy_url)
+            if self._proxy_problem is None:
+                _LOGGER.warning("Falla el proxy del SMN (%s): %s. Se reintenta en la próxima actualización", path, problem)
+            else:
+                _LOGGER.debug("El proxy del SMN sigue fallando (%s): %s", path, problem)
+            self._proxy_problem = problem
+            raise
+        if self._proxy_problem is not None:
+            _LOGGER.info("El proxy del SMN volvió a responder (antes: %s)", self._proxy_problem)
+            self._proxy_problem = None
+        return data
 
     async def _get_location_id(self) -> str:
         """Resolve and cache the SMN location id for the configured coordinates."""
@@ -155,8 +203,10 @@ class ArgentinaSMNData:
                 API_COORD_PATH,
                 params={"lat": self._latitude, "lon": self._longitude},
             )
-        except aiohttp.ClientError as err:
-            raise UpdateFailed(f"Error fetching location id from proxy: {err}") from err
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise UpdateFailed(
+                f"No se pudo averiguar la localidad del SMN: {describe_proxy_error(err, self._proxy_url)}"
+            ) from err
 
         if isinstance(data, dict):
             location_id = data.get("id") or data.get("location_id")
@@ -166,11 +216,11 @@ class ArgentinaSMNData:
             location_id = None
 
         if not location_id:
-            raise UpdateFailed(f"Unexpected location response format: {data}")
+            raise UpdateFailed(f"El SMN respondió algo inesperado al buscar la localidad: {data}")
 
         self._location_id = str(location_id)
         _LOGGER.info(
-            "Resolved location id for %s,%s: %s",
+            "Localidad del SMN para %s,%s: %s",
             self._latitude,
             self._longitude,
             self._location_id,
@@ -189,7 +239,7 @@ class ArgentinaSMNData:
         except UpdateFailed:
             raise
         except Exception as err:  # noqa: BLE001
-            raise UpdateFailed(f"Error resolving location: {err}") from err
+            raise UpdateFailed(f"Error al averiguar la localidad del SMN: {err}") from err
 
         now = time.monotonic()
         # A minute of slack: polls land at ~10-min steps, and the third one
@@ -208,8 +258,8 @@ class ArgentinaSMNData:
         """Fetch current weather data."""
         try:
             data = await self._get_json(f"{API_WEATHER_PATH}/{location_id}")
-        except aiohttp.ClientError as err:
-            _LOGGER.warning("Error fetching current weather: %s", err)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin tiempo actual del SMN: %s", err)
             return
 
         if not isinstance(data, dict):
@@ -244,8 +294,8 @@ class ArgentinaSMNData:
         """Fetch daily/hourly forecast data."""
         try:
             data = await self._get_json(f"{API_FORECAST_PATH}/{location_id}")
-        except aiohttp.ClientError as err:
-            _LOGGER.warning("Error fetching forecast: %s", err)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin pronóstico del SMN: %s", err)
             return
 
         forecast_data = data.get("forecast", []) if isinstance(data, dict) else data
@@ -330,7 +380,7 @@ class ArgentinaSMNData:
                 for timestamp, *values in zip(hourly["time"], *columns)
             ]
         except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as err:
-            _LOGGER.debug("Error fetching Open-Meteo hourly forecast: %s", err)
+            _LOGGER.debug("Sin pronóstico por hora de Open-Meteo: %s", err)
         await self._fetch_open_meteo_models()
         # Each hour also carries the two models' rain (missing ones: None).
         by_hour = {hour["when"]: hour for hour in self.open_meteo_models}
@@ -366,14 +416,14 @@ class ArgentinaSMNData:
                 for timestamp, *values in zip(hourly["time"], *columns)
             ]
         except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as err:
-            _LOGGER.debug("Error fetching Open-Meteo models: %s", err)
+            _LOGGER.debug("Sin los modelos de Open-Meteo: %s", err)
 
     async def _fetch_sun(self, location_id: str) -> None:
         """Fetch sunrise/sunset data."""
         try:
             data = await self._get_json(f"{API_SUN_PATH}/{location_id}")
-        except aiohttp.ClientError as err:
-            _LOGGER.debug("Error fetching sun data: %s", err)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin horarios de sol del SMN: %s", err)
             return
         if isinstance(data, dict):
             self.sun = data.get("sun", {})
@@ -382,8 +432,8 @@ class ArgentinaSMNData:
         """Fetch weather alerts (and heat/cold warnings for the area)."""
         try:
             data = await self._get_json(f"{API_ALERT_PATH}/{location_id}")
-        except aiohttp.ClientError as err:
-            _LOGGER.debug("Error fetching alerts (may be normal if none): %s", err)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin alertas del SMN (puede ser normal si no hay): %s", err)
             return
 
         if not isinstance(data, dict):
@@ -413,7 +463,7 @@ class ArgentinaSMNData:
         if isinstance(data, list):
             self.shortterm_alerts = data
         else:
-            self._keep_unexpired_shortterm_alerts(f"unexpected response: {data!r}")
+            self._keep_unexpired_shortterm_alerts(f"respuesta inesperada: {data!r}")
 
     def _keep_unexpired_shortterm_alerts(self, reason: object) -> None:
         """Keep the known avisos through a failed poll, except expired ones.
@@ -421,7 +471,7 @@ class ArgentinaSMNData:
         A failure says nothing about the avisos. Emptying the list would read
         as "lifted", and the next good poll would announce them as new.
         """
-        _LOGGER.debug("Keeping known short-term alerts after failed poll: %s", reason)
+        _LOGGER.debug("Falló la consulta de avisos a muy corto plazo, se mantienen los vigentes: %s", reason)
         now = datetime.now(timezone.utc)
         self.shortterm_alerts = [
             alert for alert in self.shortterm_alerts if not _aviso_expired(alert, now)
@@ -441,8 +491,8 @@ class ArgentinaSMNData:
         """Fetch avisos a muy corto plazo for the whole country (no location filter)."""
         try:
             data = await self._get_json(API_SHORTTERM_NATIONWIDE_PATH)
-        except aiohttp.ClientError as err:
-            _LOGGER.debug("Error fetching nationwide short-term alerts: %s", err)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin avisos a muy corto plazo de todo el país: %s", err)
             self.nationwide_shortterm_alerts = []
             return
 
@@ -452,8 +502,8 @@ class ArgentinaSMNData:
         """Fetch heat wave warnings for the area."""
         try:
             data = await self._get_json(f"{API_HEAT_WARNING_PATH}/{area_id}")
-        except aiohttp.ClientError as err:
-            _LOGGER.debug("Error fetching heat warnings (may be normal if none): %s", err)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin avisos por calor (puede ser normal si no hay): %s", err)
             return
         if isinstance(data, dict):
             self.heat_warnings = data
@@ -462,8 +512,8 @@ class ArgentinaSMNData:
         """Fetch cold wave warnings for the area."""
         try:
             data = await self._get_json(f"{API_COLD_WARNING_PATH}/{area_id}")
-        except aiohttp.ClientError as err:
-            _LOGGER.debug("Error fetching cold warnings (may be normal if none): %s", err)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Sin avisos por frío (puede ser normal si no hay): %s", err)
             return
         if isinstance(data, dict):
             self.cold_warnings = data
@@ -534,7 +584,7 @@ class ArgentinaSMNDataUpdateCoordinator(DataUpdateCoordinator[ArgentinaSMNData])
         removed_signatures = previous_signatures - current_signatures
 
         _LOGGER.info(
-            "Avisos a muy corto plazo changed: %d added, %d removed",
+            "Cambiaron los avisos a muy corto plazo: %d nuevos, %d terminados",
             len(added),
             len(removed_signatures),
         )
@@ -593,7 +643,7 @@ class SMNNowcastCoordinator(DataUpdateCoordinator[Nowcast | None]):
         try:
             import numpy  # noqa: F401
         except ImportError:
-            _LOGGER.warning("numpy not available, no nowcast for the next rain")
+            _LOGGER.warning("Falta numpy: no se puede calcular la próxima lluvia con radar y satélite")
             return None
         await self._async_clutter_maps()
         session = async_get_clientsession(self.hass)
@@ -619,14 +669,14 @@ class SMNNowcastCoordinator(DataUpdateCoordinator[Nowcast | None]):
             try:
                 field = await fetch()
             except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as err:
-                _LOGGER.debug("Error fetching nowcast frames: %s", err)
+                _LOGGER.debug("No se pudieron bajar las imágenes para la próxima lluvia: %s", err)
                 continue
             if field is None:
                 continue
             try:
                 nowcast = await self.hass.async_add_executor_job(run_nowcast, field, steering)
             except Exception:  # noqa: BLE001 - e.g. an image format that changed: try the next source
-                _LOGGER.warning("Error computing the nowcast from %s", field.source, exc_info=True)
+                _LOGGER.warning("Error al calcular la próxima lluvia con %s", field.source, exc_info=True)
                 continue
             if nowcast is not None:
                 return nowcast

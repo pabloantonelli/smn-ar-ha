@@ -412,7 +412,7 @@ class SMNAlertSensor(_SMNAlertBase):
                 },
             )
             _LOGGER.info(
-                "Alert created: %s (level %d - %s)",
+                "Nueva alerta: %s (nivel %d - %s)",
                 event_name,
                 level,
                 level_info["name"],
@@ -437,7 +437,7 @@ class SMNAlertSensor(_SMNAlertBase):
                     },
                 )
                 _LOGGER.info(
-                    "Alert updated: %s (level %d → %d)",
+                    "Alerta actualizada: %s (nivel %d → %d)",
                     event_name,
                     old_level,
                     level,
@@ -458,7 +458,7 @@ class SMNAlertSensor(_SMNAlertBase):
                     "level": level,
                 },
             )
-            _LOGGER.info("Alert cleared: %s (level %d)", event_name, level)
+            _LOGGER.info("Terminó la alerta: %s (nivel %d)", event_name, level)
 
         # Update previous alerts
         self._previous_alerts = current_alerts
