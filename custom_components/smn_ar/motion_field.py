@@ -15,8 +15,9 @@ numpy only. CPU only, run it in an executor.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 import math
+import threading
 from typing import Any
 
 from .nowcast import (
@@ -49,6 +50,12 @@ class MotionField:
     km_per_px: float
     tracked: int  # windows with their own motion
     windows: int
+    # _trace_float's whole steps, already taken: see there.
+    _paths: dict[Any, list[tuple[Any, Any]]] = dataclass_field(default_factory=dict, init=False, repr=False, compare=False)
+    # The GIF's and the MP4's drawings can take them at the same time.
+    _paths_lock: threading.Lock = dataclass_field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
 
 def _window_starts(size: int, window: int) -> list[int]:
@@ -200,18 +207,33 @@ def _trace_float(shape: tuple[int, int], motion: MotionField, minutes: float, st
     import numpy as np
 
     h, w = shape
-    y, x = np.mgrid[0:h, 0:w].astype(np.float64)
-    px_per_min_x = motion.east / 60 / motion.km_per_px
-    px_per_min_y = -motion.north / 60 / motion.km_per_px
     # Whole steps, then what's left: the same path for every lead, so the
     # video's frames in between don't wobble as the step size changes.
     # Negative minutes trace forward: where each pixel's cloud will be.
     sign = 1 if minutes >= 0 else -1
     whole, rest = divmod(abs(minutes), step_minutes)
-    for dt in [sign * step_minutes] * int(whole) + ([sign * rest] if rest > 1e-9 else []):
+    whole = int(whole)
+    # The whole steps are the same for every lead: each one is taken once
+    # per field and kept (a video asks for ~100 leads, and redoing them
+    # every time was most of the Radar's CPU).
+    px_per_min_x = motion.east / 60 / motion.km_per_px
+    px_per_min_y = -motion.north / 60 / motion.km_per_px
+
+    def step(x: Any, y: Any, dt: float) -> tuple[Any, Any]:
         u = _sample(px_per_min_x, x, y)
         v = _sample(px_per_min_y, x, y)
-        x, y = x - u * dt, y - v * dt
+        return x - u * dt, y - v * dt
+
+    with motion._paths_lock:
+        paths = motion._paths.setdefault((shape, step_minutes, sign), [])
+        if not paths:
+            y, x = np.mgrid[0:h, 0:w].astype(np.float64)
+            paths.append((x, y))
+        while len(paths) <= whole:
+            paths.append(step(*paths[-1], sign * step_minutes))
+        x, y = paths[whole]
+    if rest > 1e-9:
+        x, y = step(x, y, sign * rest)
     valid = (x >= 0) & (x <= w - 1) & (y >= 0) & (y <= h - 1)
     return y, x, valid
 

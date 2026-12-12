@@ -10,6 +10,7 @@ warning/shortterm data used by sensor.py).
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterable
 import functools
 from datetime import datetime, timedelta
 import logging
@@ -155,6 +156,23 @@ def _alerts_key(alerts: list[dict[str, Any]]) -> frozenset[tuple[Any, ...]]:
     return frozenset(ArgentinaSMNData._shortterm_alert_signature(alert) for alert in alerts)
 
 
+_VIDEO_LOCK_KEY = f"{DOMAIN}_video_lock"
+
+
+async def _async_encode_mp4(
+    hass: HomeAssistant, frames: list[Any], inbetweens: dict[int, Callable[[], Iterable[Any]]] | None = None
+) -> bytes | None:
+    """encode_mp4, one video at a time across all the cameras.
+
+    The radar's and the four satellite ones are due at the same time:
+    each MP4 is the costliest step (hundreds of MB while it runs), so
+    they wait in line instead of adding up.
+    """
+    lock = hass.data.setdefault(_VIDEO_LOCK_KEY, asyncio.Lock())
+    async with lock:
+        return await hass.async_add_executor_job(encode_mp4, frames, inbetweens)
+
+
 class _SMNVideoMixin:
     """An animated camera's MP4, served by SMNSatelliteVideoView.
 
@@ -189,9 +207,9 @@ class _SMNVideoMixin:
         self.async_on_remove(lambda: self.hass.data[_VIDEOS_KEY].pop(self.entity_id, None))
 
     async def _async_encode_video(
-        self, frames: list[Any], inbetweens: dict[int, list[Any]] | None = None
+        self, frames: list[Any], inbetweens: dict[int, Callable[[], Iterable[Any]]] | None = None
     ) -> None:
-        video = await self.hass.async_add_executor_job(encode_mp4, frames, inbetweens)
+        video = await _async_encode_mp4(self.hass, frames, inbetweens)
         if video:
             self.video = video
             self._video_built_at = dt_util.utcnow()
@@ -465,18 +483,16 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
             # Each region's own motion, when the clouds' was measured.
             flow=self._layers.flow if motion is self._layers.motion else None,
         )
-        frames, _ = await self.hass.async_add_executor_job(render)
-        image = await self.hass.async_add_executor_job(encode_gif, frames)
-        # The GIF is what a snapshot waits for; the MP4, with the frames in
-        # between that move the clouds (several seconds more), follows.
-        self.hass.async_create_task(self._async_encode_radar_video(render))
-        return image
-
-    async def _async_encode_radar_video(self, render: Any) -> None:
+        # One drawing for both: the frames in between that move the clouds
+        # are only drawn when the MP4 gets to them.
         frames, inbetweens = await self.hass.async_add_executor_job(
             functools.partial(render, inbetweens=VIDEO_INBETWEENS)
         )
-        await self._async_encode_video(frames, inbetweens)
+        image = await self.hass.async_add_executor_job(encode_gif, frames)
+        # The GIF is what a snapshot waits for; the MP4 (several seconds
+        # more) follows.
+        self.hass.async_create_task(self._async_encode_video(frames, inbetweens))
+        return image
 
 
 class _SMNSatelliteAnimationCamera(
@@ -544,7 +560,7 @@ class _SMNSatelliteAnimationCamera(
             frames = await self._build_frames()
             if frames:
                 self._image = await self.hass.async_add_executor_job(encode_gif, frames)
-                video = await self.hass.async_add_executor_job(encode_mp4, frames)
+                video = await _async_encode_mp4(self.hass, frames)
                 if video:
                     self.video = video
                     self._video_built_at = dt_util.utcnow()
