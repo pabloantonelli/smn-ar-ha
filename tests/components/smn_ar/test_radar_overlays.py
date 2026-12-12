@@ -222,7 +222,9 @@ def test_inbetweens_move_the_clouds() -> None:
     frames, tweens = render_radar_animation(layers, LAT, LON, flow=flow, now=LATEST, inbetweens=3)
     assert len(frames) == 3 + FORECAST_FRAMES
     assert sorted(tweens) == list(range(len(frames) - 1))
-    assert all(len(between) == 3 and between[0].size == frames[0].size for between in tweens.values())
+    for between in tweens.values():
+        made = list(between())
+        assert len(made) == 3 and made[0].size == frames[0].size
     # Without asking, none; without a field, none (the MP4 fades instead).
     assert render_radar_animation(layers, LAT, LON, flow=flow, now=LATEST)[1] == {}
     motion = Motion(speed_kmh=40, toward_deg=90, source="t")

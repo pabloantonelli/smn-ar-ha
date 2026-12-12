@@ -12,6 +12,7 @@ import io
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import aiohttp
@@ -1025,11 +1026,17 @@ def encode_gif(frames: list[Any], frame_ms: int = 450, hold_last_ms: int = 1500)
 VIDEO_INBETWEENS = _VIDEO_INBETWEENS
 
 
-def encode_mp4(frames: list[Any], inbetweens: dict[int, list[Any]] | None = None) -> bytes | None:
+def encode_mp4(
+    frames: list[Any], inbetweens: dict[int, Callable[[], Iterable[Any]]] | None = None
+) -> bytes | None:
     """H.264 MP4 of `frames` with crossfaded in-betweens, or None without PyAV.
 
-    `inbetweens` replaces the crossfade between frame i and i + 1 with its
-    own frames (the Radar's, which move the clouds instead), by i.
+    `inbetweens` replaces the crossfade between frame i and i + 1 with the
+    frames its entry gives when called (the Radar's, which move the clouds
+    instead), by i.
+
+    Each frame is encoded as soon as it's made, never all of them at once:
+    with in-betweens there are ~100 full-size frames, well over 1 GB.
 
     PyAV ships with Home Assistant itself (its `stream` integration uses
     it), so this adds no dependency in practice; it's imported lazily so a
@@ -1045,28 +1052,32 @@ def encode_mp4(frames: list[Any], inbetweens: dict[int, list[Any]] | None = None
     # yuv420p needs even dimensions.
     width, height = frames[0].size
     width, height = width - width % 2, height - height % 2
-    frames = [f if f.size == (width, height) else f.crop((0, 0, width, height)) for f in frames]
+
+    def even(frame: Any) -> Any:
+        return frame if frame.size == (width, height) else frame.crop((0, 0, width, height))
 
     # The caption/timeline bar isn't blended (it would overlap two
     # timestamps): in-betweens take it from whichever real frame is nearer.
     bar = min(height, _caption_bar_height(width, len(frames) > 1) + 2)
     bar_box = (0, height - bar, width, height)
-    sequence: list[Any] = []
     inbetweens = inbetweens or {}
-    for index, (current, following) in enumerate(zip(frames, frames[1:])):
-        sequence.append(current)
-        if index in inbetweens:
-            sequence.extend(
-                f if f.size == (width, height) else f.crop((0, 0, width, height)) for f in inbetweens[index]
-            )
-            continue
-        for step in range(1, _VIDEO_INBETWEENS + 1):
-            weight = step / (_VIDEO_INBETWEENS + 1)
-            blended = Image.blend(current, following, weight)
-            nearest = current if weight < 0.5 else following
-            blended.paste(nearest.crop(bar_box), (0, height - bar))
-            sequence.append(blended)
-    sequence.extend([frames[-1]] * max(1, round(_VIDEO_FPS * _VIDEO_HOLD_LAST_SECONDS)))
+
+    def sequence() -> Iterator[Any]:
+        for index, (current, following) in enumerate(zip(frames, frames[1:])):
+            current, following = even(current), even(following)
+            yield current
+            if index in inbetweens:
+                yield from (even(f) for f in inbetweens[index]())
+                continue
+            for step in range(1, _VIDEO_INBETWEENS + 1):
+                weight = step / (_VIDEO_INBETWEENS + 1)
+                blended = Image.blend(current, following, weight)
+                nearest = current if weight < 0.5 else following
+                blended.paste(nearest.crop(bar_box), (0, height - bar))
+                yield blended
+        last = even(frames[-1])
+        for _ in range(max(1, round(_VIDEO_FPS * _VIDEO_HOLD_LAST_SECONDS))):
+            yield last
 
     # `faststart` (index at the start of the file, which messaging apps
     # expect) rewrites the file at close, so it needs a real path rather
@@ -1081,7 +1092,7 @@ def encode_mp4(frames: list[Any], inbetweens: dict[int, list[Any]] | None = None
         stream.width, stream.height = width, height
         stream.pix_fmt = "yuv420p"
         stream.options = {"crf": "23", "preset": "veryfast"}
-        for image in sequence:
+        for image in sequence():
             for packet in stream.encode(av.VideoFrame.from_image(image)):
                 container.mux(packet)
         for packet in stream.encode():

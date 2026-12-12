@@ -10,6 +10,7 @@ warning/shortterm data used by sensor.py).
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterable
 import functools
 from datetime import datetime, timedelta
 import logging
@@ -189,7 +190,7 @@ class _SMNVideoMixin:
         self.async_on_remove(lambda: self.hass.data[_VIDEOS_KEY].pop(self.entity_id, None))
 
     async def _async_encode_video(
-        self, frames: list[Any], inbetweens: dict[int, list[Any]] | None = None
+        self, frames: list[Any], inbetweens: dict[int, Callable[[], Iterable[Any]]] | None = None
     ) -> None:
         video = await self.hass.async_add_executor_job(encode_mp4, frames, inbetweens)
         if video:

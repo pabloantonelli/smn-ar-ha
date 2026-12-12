@@ -29,6 +29,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import aiohttp
@@ -1077,8 +1078,11 @@ def render_radar_animation(
     now: datetime | None = None,
     flow: Any | None = None,
     inbetweens: int = 0,
-) -> tuple[list[Any], dict[int, list[Any]]]:
+) -> tuple[list[Any], dict[int, Callable[[], Iterator[Any]]]]:
     """(render_radar_frames' frames, `inbetweens` frames between frame i and i + 1, by i).
+
+    Each transition's frames in between come from calling its entry, one
+    at a time, so encode_mp4 never holds more than one of them.
 
     With a `flow`, the frames in between move the clouds along it instead
     of fading one image into the next (satellite.encode_mp4's default),
@@ -1207,25 +1211,30 @@ def render_radar_animation(
                 if between is not None:
                     cloud_layers[i] = clouds_of(crop_inner(between))
 
-    # The clouds of the frames in between, by the transition's first frame.
-    tween_clouds: dict[int, list[Any | None]] = {}
+    # The padded infrared of each frame in between, by the transition's
+    # first frame: made only when encode_mp4 gets to it (see below).
+    tween_rasters: dict[int, Callable[[float], Any | None]] = {}
+    fractions: list[float] = []
     if use_flow and inbetweens > 0:
         from .motion_field import advect_image
 
         fractions = [step / (inbetweens + 1) for step in range(1, inbetweens + 1)]
         for i in range(observed_count - 1):
             start, stop = layers.frames[i].when, layers.frames[i + 1].when
-            between = [observed_at(start + (stop - start) * f) for f in fractions]
-            if any(raster is None for raster in between):
+            # Published images on both sides of the first and the last one
+            # in between, so of all of them.
+            if any(_bracketing_rasters(layers, start + (stop - start) * f) is None for f in (fractions[0], fractions[-1])):
                 continue
-            tween_clouds[i] = [clouds_of(crop_inner(raster)) for raster in between]
+            tween_rasters[i] = functools.partial(
+                lambda f, start, stop: observed_at(start + (stop - start) * f), start=start, stop=stop
+            )
         frame_leads = [0] + leads
         for j in range(len(leads)):
-            start_lead, stop_lead = frame_leads[j], frame_leads[j + 1]
-            tween_clouds[observed_count - 1 + j] = [
-                clouds_of(crop_inner(advect_image(layers.latest_padded, flow, start_lead + f * (stop_lead - start_lead))))
-                for f in fractions
-            ]
+            tween_rasters[observed_count - 1 + j] = functools.partial(
+                lambda f, a, b: advect_image(layers.latest_padded, flow, a + f * (b - a)),
+                a=frame_leads[j],
+                b=frame_leads[j + 1],
+            )
 
     # Always the national outline here, not the province's: this camera is
     # zoomed in tight around one lat/lon (a fixed ~area, no zoom control),
@@ -1276,15 +1285,24 @@ def render_radar_animation(
         return frame.convert("RGB")
 
     frames = [compose(clouds, i) for i, clouds in enumerate(cloud_layers)]
-    tweens = {
-        i: [
+    del cloud_layers, processed
+
+    def tween_frames(i: int) -> Iterator[Any]:
+        """Transition i's frames in between, one at a time.
+
+        Lazy on purpose: ~100 of them at full size, all at once, took
+        Home Assistant past 1.5 GB and the kernel killed it (OOM).
+        """
+        raster_at = tween_rasters[i]
+        for f in fractions:
+            raster = raster_at(f)
+            clouds = clouds_of(crop_inner(raster)) if raster is not None else None
             # The bar (time, timeline) of whichever real frame is nearer,
             # like encode_mp4's fades.
-            compose(clouds, i if (step + 1) / (len(between) + 1) < 0.5 else i + 1)
-            for step, clouds in enumerate(between)
-        ]
-        for i, between in tween_clouds.items()
-        if i + 1 < len(frames)
+            yield compose(clouds, i if f < 0.5 else i + 1)
+
+    tweens = {
+        i: functools.partial(tween_frames, i) for i in tween_rasters if i + 1 < len(frames)
     }
     return frames, tweens
 
