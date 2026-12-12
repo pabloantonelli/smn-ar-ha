@@ -77,3 +77,26 @@ def test_advect_image_moves_by_fractions_of_a_pixel() -> None:
     positions = [centroid(advect_image(image, field, minutes)) for minutes in (0, 2.5, 5, 7.5, 10)]
     steps = np.diff(positions)
     assert np.allclose(steps, 0.25, atol=0.05)
+
+
+def test_traces_reuse_their_whole_steps() -> None:
+    """Every lead gives the same path whether the field already took its steps or not."""
+    import numpy as np
+
+    from custom_components.smn_ar.motion_field import MotionField, _trace_float
+
+    rng = np.random.default_rng(1)
+    shape = (40, 50)
+
+    def fresh() -> MotionField:
+        return MotionField(
+            east=rng.normal(40, 15, shape), north=rng.normal(-10, 15, shape), km_per_px=2.1, tracked=1, windows=1
+        )
+
+    field = fresh()
+    leads = (120, 7.5, 0, 35, -6, -10, 100, 2.5)
+    shared = [_trace_float(shape, field, minutes, 10) for minutes in leads]
+    for minutes, (y, x, valid) in zip(leads, shared):
+        alone = MotionField(east=field.east, north=field.north, km_per_px=2.1, tracked=1, windows=1)
+        y2, x2, valid2 = _trace_float(shape, alone, minutes, 10)
+        assert np.array_equal(y, y2) and np.array_equal(x, x2) and np.array_equal(valid, valid2)
