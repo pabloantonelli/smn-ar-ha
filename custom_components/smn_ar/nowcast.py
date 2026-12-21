@@ -46,6 +46,7 @@ from .const import (
     GIBS_MAX_ZOOM_INFRARED,
     GIBS_TILE_URL_TEMPLATE,
     NOWCAST_AREA_RADIUS_KM,
+    NOWCAST_HOLD_MINUTES,
     NOWCAST_HORIZON_MINUTES,
     NOWCAST_LOCATION_RADIUS_KM,
     NOWCAST_MAX_AGE_MINUTES,
@@ -202,6 +203,29 @@ class Nowcast:
     intensity: float | None = None  # dBZ, or the cloud-top temperature in °C
     distance_km: float | None = None  # how far the incoming echo is in the latest frame
     from_deg: float | None = None  # bearing from the location to it
+
+
+def hold_arrival(previous: Nowcast | None, latest: Nowcast | None) -> Nowcast | None:
+    """The latest nowcast, or the previous one while its arrival is recent and the latest has none.
+
+    A radar echo that drops out of a frame or two isn't gone: keep the
+    previous arrival for NOWCAST_HOLD_MINUTES of frames from the same radar
+    (only measured for the radar, so not the infrared). Its
+    frame time doesn't move, so the hold runs out by itself; and it's
+    dropped as soon as it isn't current (see Nowcast.is_current).
+    """
+    if (
+        latest is None
+        or latest.arrival is not None
+        or previous is None
+        or previous.arrival is None
+        or previous.source != latest.source
+        or not latest.source.startswith(SOURCE_RADAR)
+        or not previous.is_current(latest.frame_time)
+        or latest.frame_time - previous.frame_time > timedelta(minutes=NOWCAST_HOLD_MINUTES)
+    ):
+        return latest
+    return previous
 
 
 def km_per_pixel(latitude: float, zoom: int) -> float:

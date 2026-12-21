@@ -11,11 +11,13 @@ from custom_components.smn_ar.nowcast import (
     SOURCE_SATELLITE,
     Field,
     Motion,
+    Nowcast,
     agrees_with,
     aviso_arrival,
     decode_infrared,
     decode_radar,
     estimate_motion,
+    hold_arrival,
     project_arrival,
     run_nowcast,
     steering_motion,
@@ -267,3 +269,39 @@ def test_clutter_maps_learn_terrain_and_persist(tmp_path) -> None:
     restored.load(path)
     assert restored.mask("RMA1")[2, 2]
     ClutterMaps().load(str(tmp_path / "missing.npz"))  # no file yet: fine
+
+
+def _radar_nowcast(frame_minutes: int, arrival_minutes: int | None, source: str = f"{SOURCE_RADAR} SINARAME Córdoba") -> Nowcast:
+    frame_time = T0 + timedelta(minutes=frame_minutes)
+    return Nowcast(
+        source=source,
+        frame_time=frame_time,
+        horizon_end=frame_time + timedelta(hours=2),
+        motion=None,
+        arrival=None if arrival_minutes is None else T0 + timedelta(minutes=arrival_minutes),
+    )
+
+
+def test_hold_keeps_a_radar_arrival_through_a_missing_frame() -> None:
+    previous = _radar_nowcast(0, 60)
+    assert hold_arrival(previous, _radar_nowcast(10, None)) is previous
+    assert hold_arrival(previous, _radar_nowcast(20, None)) is previous
+
+
+def test_hold_runs_out() -> None:
+    previous = _radar_nowcast(0, 60)
+    latest = _radar_nowcast(30, None)
+    assert hold_arrival(previous, latest) is latest
+
+
+def test_hold_prefers_a_new_arrival() -> None:
+    latest = _radar_nowcast(10, 90)
+    assert hold_arrival(_radar_nowcast(0, 60), latest) is latest
+
+
+def test_hold_not_across_sources_nor_for_the_infrared() -> None:
+    latest = _radar_nowcast(10, None, source="radar RainViewer")
+    assert hold_arrival(_radar_nowcast(0, 60), latest) is latest
+    infrared_latest = _radar_nowcast(10, None, source=SOURCE_SATELLITE)
+    assert hold_arrival(_radar_nowcast(0, 60, source=SOURCE_SATELLITE), infrared_latest) is infrared_latest
+    assert hold_arrival(None, latest) is latest
