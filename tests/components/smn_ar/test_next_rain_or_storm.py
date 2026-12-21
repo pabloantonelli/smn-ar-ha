@@ -383,7 +383,7 @@ def test_message_never_says_a_forecast_is_under_way() -> None:
     next_any, _ = _find_with(open_meteo_hourly=[_hour(8, 60, 1.0)])
     assert next_any["when"] <= NOW
     message = next_rain_message(next_any, None, NOW)
-    assert message["titulo"] == "Lluvia posible ahora"
+    assert message["titulo"] == "Lluvia posible hasta las 09:00"
     assert message["icono"] == "mdi:weather-cloudy-clock"
 
 

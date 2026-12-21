@@ -484,6 +484,9 @@ def next_rain_message(
         titulo = f"Aviso de {tipo} vigente"
     elif under_way and observed:
         titulo = f"{tipo.capitalize()} en curso"
+    elif under_way and next_any.get("odds_until"):
+        # A forecast's window, not rain that's falling: say until when its odds run.
+        titulo = f"{tipo.capitalize()} posible hasta {_day_and_time(next_any['odds_until'], now)}"
     elif under_way:
         titulo = f"{tipo.capitalize()} posible ahora"
     elif observed:

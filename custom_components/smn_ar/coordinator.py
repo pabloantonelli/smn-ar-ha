@@ -48,6 +48,7 @@ from .nowcast import (
     fetch_infrared_field,
     fetch_radar_field,
     fetch_sinarame_field,
+    hold_arrival,
     radar_covers,
     sinarame_radars_for,
     run_nowcast,
@@ -679,5 +680,5 @@ class SMNNowcastCoordinator(DataUpdateCoordinator[Nowcast | None]):
                 _LOGGER.warning("Error al calcular la próxima lluvia con %s", field.source, exc_info=True)
                 continue
             if nowcast is not None:
-                return nowcast
+                return hold_arrival(self.data, nowcast)
         return None

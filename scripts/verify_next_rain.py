@@ -63,7 +63,8 @@ def fetch_metars(station: str, start: datetime, end: datetime) -> list[tuple[dat
     reports = []
     for row in csv.DictReader(io.StringIO(text)):
         when = datetime.strptime(row["valid"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
-        tokens = row["metar"].split(" RMK")[0].split()
+        # Only the observed weather: the trend (BECMG/TEMPO ... TS) and remarks forecast or comment.
+        tokens = re.split(r" (?:RMK|TEMPO|BECMG|NOSIG)\b", row["metar"])[0].split()
         reports.append((when, any(_RAIN.match(t) for t in tokens if not t.startswith("VC"))))
     return reports
 
