@@ -95,6 +95,9 @@
       },
       "hail_alert": {
         "name": "Hail"
+      },
+      "for_your_location": {
+        "name": "For your location"
       }
     },
     "camera": {

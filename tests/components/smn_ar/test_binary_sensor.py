@@ -225,3 +225,52 @@ async def test_nearby_hail_entity_removed(hass: HomeAssistant, freezer) -> None:
     entry = await _setup(hass, before_setup=register_legacy_entity)
 
     assert registry.async_get_entity_id("binary_sensor", DOMAIN, f"{entry.entry_id}_nearby_hail") is None
+
+
+STORM_ZONE_ONLY = {
+    **ZONE_ALERTS,
+    "warnings": [{**ZONE_ALERTS["warnings"][0], "events": [ZONE_ALERTS["warnings"][0]["events"][1]]}],
+    "reports": [{"event_id": 41, "levels": [{"level": 3, "description": "Tormentas fuertes", "instruction": None}]}],
+}
+
+
+async def test_for_your_location_nearby_aviso(hass: HomeAssistant, freezer) -> None:
+    """An aviso within the radius turns it on, with the texts a dashboard shows."""
+    freezer.move_to(MORNING)
+    entry = await _setup(hass, avisos=[STORM_AVISO], alerts=STORM_ZONE_ONLY)
+
+    state = _state(hass, entry, "_for_your_location")
+    assert state.state == STATE_ON
+    assert state.attributes["tipo"] == "aviso"
+    assert state.attributes["titulo"] == "Tormentas fuertes con lluvias intensas y ocasional caida de granizo"
+    assert state.attributes["detalle"] == "A 20 km al sur · hasta las 09:30"
+    assert state.attributes["icono"] == "mdi:weather-hail"
+    assert state.attributes["color"] == "naranja"
+    assert state.attributes["textos"][0].endswith("Buscá refugio.")
+    assert len(state.attributes["avisos"]) == 1
+
+
+async def test_for_your_location_zone_forecast_is_only_a_line(hass: HomeAssistant, freezer) -> None:
+    """SMN's storm forecast for the zone and a far aviso don't turn it on."""
+    freezer.move_to(MORNING)
+    entry = await _setup(hass, avisos=[STORM_AVISO], alerts=STORM_ZONE_ONLY, options={"alert_radius_km": 10})
+
+    state = _state(hass, entry, "_for_your_location")
+    assert state.state == STATE_OFF
+    assert state.attributes["tipo"] is None
+    assert state.attributes["pronostico_zona"] == "El SMN pronostica tormenta (amarillo) para tu zona"
+    assert state.attributes["pronostico_zona_textos"] == ["Tormentas fuertes"]
+
+
+async def test_for_your_location_zone_alert_without_polygon(hass: HomeAssistant, freezer) -> None:
+    """Fog has no aviso polygon: its zone alert turns it on; the storm forecast stays a line."""
+    freezer.move_to(MORNING)
+    entry = await _setup(hass, alerts=ZONE_ALERTS)
+
+    state = _state(hass, entry, "_for_your_location")
+    assert state.state == STATE_ON
+    assert state.attributes["tipo"] == "alerta"
+    assert state.attributes["titulo"] == "Alerta amarilla por niebla"
+    assert state.attributes["detalle"] == "Para tu zona, franja de la mañana"
+    assert state.attributes["textos"] == ["Niebla densa", "Manejá con cuidado"]
+    assert state.attributes["pronostico_zona"] == "El SMN pronostica tormenta (amarillo) para tu zona"

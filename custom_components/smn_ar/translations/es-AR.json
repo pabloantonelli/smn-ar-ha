@@ -95,6 +95,9 @@
       },
       "hail_alert": {
         "name": "Granizo"
+      },
+      "for_your_location": {
+        "name": "Para tu ubicación"
       }
     },
     "camera": {

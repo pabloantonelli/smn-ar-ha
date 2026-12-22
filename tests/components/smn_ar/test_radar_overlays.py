@@ -19,6 +19,7 @@ from custom_components.smn_ar.radar import (
     alert_polygons_layer,
     forecast_confidence,
     infrared_motion,
+    nearby_alerts,
     place_labels_layer,
     render_radar_frames,
 )
@@ -39,6 +40,21 @@ def test_aviso_zone_is_drawn() -> None:
     assert layer is not None
     assert layer.size == (SIZE, SIZE)
     assert layer.getchannel("A").getbbox() is not None
+
+
+def test_caption_only_for_nearby_avisos() -> None:
+    """An aviso in view but beyond the radius gets drawn, not captioned."""
+    far = {
+        "title": "LEJOS",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[-65.2, -32.0], [-64.4, -32.0], [-64.4, -32.3], [-65.2, -32.3]]],
+        },
+    }
+    near = {**AVISO, "title": "CERCA"}
+    assert nearby_alerts([far, near], LAT, LON, 20) == [near]
+    assert nearby_alerts([far], LAT, LON, 20) == []
+    assert nearby_alerts([far, near], LAT, LON, None) == [far, near]
 
 
 def test_no_aviso_geometry_no_layer() -> None:

@@ -6,6 +6,10 @@ Alerts come in two flavors, depending on what SMN publishes for each type:
   "Cualquier aviso", all in the "Avisos cercanos" device): SMN issues these as avisos a muy corto plazo
   with a polygon, so they turn on when a matching aviso is within the
   radius configured in the integration's options.
+- "Para tu ubicación" (in "Avisos cercanos") joins what concerns the place
+  itself: any aviso within the radius, or a zone alert for what has no
+  polygon. It carries the texts a dashboard shows, so dashboards don't
+  repeat the rule.
 - By zone (temperatures, fog, dust, smoke, volcanic ash, and the summary
   "Cualquier alerta", in the "Alertas de la zona" device): SMN only forecasts these for the whole alert
   zone the location belongs to, with a level per period of the day — they
@@ -34,6 +38,7 @@ from homeassistant.helpers.event import async_track_utc_time_change
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .alert_levels import (
+    ARG_TZ,
     PERIOD_START_UTC_HOURS,
     active_events_now,
     current_period,
@@ -91,6 +96,7 @@ async def async_setup_entry(
             entities.append(SMNZoneEventAlertSensor(coordinator, config_entry, event_id, event_name))
     entities.append(SMNShortTermAlertSensor(coordinator, config_entry))
     entities.append(SMNHailAlertSensor(coordinator, config_entry))
+    entities.append(SMNForYourLocationSensor(coordinator, config_entry))
 
     async_add_entities(entities)
 
@@ -567,3 +573,168 @@ class SMNHailAlertSensor(_SMNNearbyAlertBase):
             **self._nearby_attributes(),
             "zone_alert_mentions": _zone_hail_mentions(self.coordinator.data.alerts),
         }
+
+
+# Events SMN only forecasts by zone (no aviso polygon): heat, cold, fog, ash,
+# dust, smoke. For these the zone alert is all there is.
+_ZONE_ONLY_EVENTS = {
+    event_id: name for event_id, name in ALERT_EVENT_MAP.items() if name not in ALERT_EVENT_NEARBY_KEYWORDS
+}
+_DIRECTIONS_ES = ["norte", "noreste", "este", "sureste", "sur", "suroeste", "oeste", "noroeste"]
+_FEMININE_LEVEL = {"amarillo": "amarilla", "rojo": "roja"}
+_EVENT_SHORT_ES = {"altas_temperaturas": "calor", "bajas_temperaturas": "frío"}
+
+
+def _sentence(title: str) -> str:
+    text = title.strip().rstrip(".").lower()
+    return text[:1].upper() + text[1:]
+
+
+def _local_time(iso: str | None) -> str | None:
+    try:
+        return datetime.fromisoformat(iso).astimezone(ARG_TZ).strftime("%H:%M") if iso else None
+    except ValueError:
+        return None
+
+
+def _where_and_until(distance: float, bearing: float, end_date: str | None) -> str:
+    """"Sobre tu ubicación" or "A 12 km al noreste", plus " · hasta las 11:54"."""
+    if distance < 0.5:
+        where = "Sobre tu ubicación"
+    else:
+        where = f"A {round(distance)} km al {_DIRECTIONS_ES[round(bearing / 45) % 8]}"
+    until = _local_time(end_date)
+    return f"{where} · hasta las {until}" if until else where
+
+
+def _aviso_icon(title: str) -> str:
+    text = title.upper()
+    for word, icon in (
+        ("GRANIZO", "mdi:weather-hail"),
+        ("TORMENTA", "mdi:weather-lightning-rainy"),
+        ("LLUVIA", "mdi:weather-pouring"),
+        ("NEVADA", "mdi:weather-snowy-heavy"),
+        ("NIEVE", "mdi:weather-snowy-heavy"),
+        ("ZONDA", "mdi:weather-windy-variant"),
+        ("VIENTO", "mdi:weather-windy"),
+        ("RAFAGA", "mdi:weather-windy"),
+    ):
+        if word in text:
+            return icon
+    return "mdi:alert"
+
+
+class SMNForYourLocationSensor(_SMNNearbyAlertBase):
+    """Avisos cercanos, Para tu ubicación: what concerns the place itself, ready to show.
+
+    On for any aviso a corto plazo within the radius, or a zone alert for an
+    event SMN has no polygon for (heat, cold, fog, ash, dust, smoke). SMN's
+    zone forecast for storm, rain, wind or snow covers a whole department
+    and doesn't turn it on: it's in `pronostico_zona`, as one line.
+    """
+
+    _attr_translation_key = "for_your_location"
+    _attr_icon = "mdi:home-alert"
+    _refresh_on_period_change = True
+
+    def __init__(self, coordinator, config_entry) -> None:
+        super().__init__(coordinator, config_entry, "_for_your_location")
+
+    def _criterio(self) -> str:
+        return (
+            "Se enciende si hay un aviso a corto plazo del SMN a menos de "
+            f"{_format_km(self._radius_km)} km de tu ubicación, o una alerta del SMN para tu zona "
+            "por algo que no tiene aviso con zona dibujada (calor, frío, niebla, humo, polvo o ceniza). "
+            "El pronóstico del SMN por zona para tormenta, lluvia o viento no la enciende: "
+            "está en `pronostico_zona`"
+        )
+
+    def _within(self) -> list[tuple[float, float, dict[str, Any]]]:
+        return [item for item in self._ranked() if item[0] <= self._radius_km]
+
+    def _zone_only_on(self) -> list[tuple[int, str, int]]:
+        """(event id, name, level now) of the zone-only events with an alert now, highest level first."""
+        alerts = self.coordinator.data.alerts
+        found = [
+            (event_id, name, event_levels(alerts, event_id)[0]) for event_id, name in _ZONE_ONLY_EVENTS.items()
+        ]
+        return sorted((item for item in found if item[2] > 1), key=lambda item: -item[2])
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._within()) or bool(self._zone_only_on())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        alerts = self.coordinator.data.alerts
+        within = self._within()
+        zone_only = self._zone_only_on()
+        attrs: dict[str, Any] = {
+            "criterio": self._criterio(),
+            "radius_km": self._radius_km,
+            "tipo": None,
+            "titulo": None,
+            "detalle": None,
+            "nivel": None,
+            "color": None,
+            "icono": None,
+            "textos": [],
+        }
+        if within:
+            distance, bearing, aviso = within[0]
+            title = aviso.get("title") or ""
+            attrs.update(
+                {
+                    "tipo": "aviso",
+                    "titulo": _sentence(title) or "Aviso del SMN cerca",
+                    "detalle": _where_and_until(distance, bearing, aviso.get("end_date")),
+                    "nivel": "aviso",
+                    "color": "naranja",
+                    "icono": _aviso_icon(title),
+                    "textos": [
+                        ". ".join(filter(None, [_sentence(a.get("title") or ""), a.get("instructions")]))
+                        for _, _, a in within
+                    ],
+                }
+            )
+        elif zone_only:
+            event_id, name, level = zone_only[0]
+            info = ALERT_LEVEL_MAP.get(level, ALERT_LEVEL_MAP[1])
+            label = _EVENT_SHORT_ES.get(name, ALERT_EVENT_LABELS_ES.get(name, name))
+            texts = []
+            for other_id, _, other_level in zone_only:
+                texts.extend(filter(None, level_report(alerts, other_id, other_level)))
+            attrs.update(
+                {
+                    "tipo": "alerta",
+                    "titulo": (
+                        f"Advertencia por {label}"
+                        if info["name"] == "advertencia"
+                        else f"Alerta {_FEMININE_LEVEL.get(info['name'], info['name'])} por {label}"
+                    ),
+                    "detalle": f"Para tu zona, franja de la {current_period()[2]}",
+                    "nivel": info["name"],
+                    "color": info["color"],
+                    "icono": ALERT_EVENT_ICONS.get(name, "mdi:alert"),
+                    "textos": texts,
+                }
+            )
+        # SMN's zone forecast for everything else (storm, rain, wind, snow).
+        shown = {event_id for event_id, _, _ in zone_only}
+        forecast = [event for event in active_events_now(alerts) if event["event_id"] not in shown]
+        attrs["pronostico_zona"] = (
+            "El SMN pronostica "
+            + ", ".join(
+                f"{ALERT_EVENT_LABELS_ES.get(ALERT_EVENT_MAP.get(e['event_id'], ''), 'alerta')} "
+                f"({ALERT_LEVEL_MAP.get(e['level'], ALERT_LEVEL_MAP[1])['name']})"
+                for e in forecast
+            )
+            + " para tu zona"
+            if forecast
+            else None
+        )
+        attrs["pronostico_zona_textos"] = [
+            text for e in forecast if (text := level_report(alerts, e["event_id"], e["level"])[0])
+        ]
+        attrs["avisos"] = [_aviso_summary(*item) for item in within]
+        return attrs

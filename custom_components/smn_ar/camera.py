@@ -58,6 +58,7 @@ from .const import (
 from . import devices
 from .devices import device_info
 from .coordinator import ArgentinaSMNData, ArgentinaSMNDataUpdateCoordinator
+from .alert_levels import get_alert_radius_km
 from .alerts_map import build_country_alerts_jpeg
 from .nowcast import MOTION_WIND, SOURCE_SATELLITE, steering_motion
 from .radar import RadarLayers, fetch_radar_layers, measure_infrared, radar_view_bbox, render_radar_animation
@@ -482,6 +483,9 @@ class SMNRadarCamera(_SMNVideoMixin, _SMNAlertsImageCamera):
             headline=next_rain_title(self.coordinator, self._config_entry),
             # Each region's own motion, when the clouds' was measured.
             flow=self._layers.flow if motion is self._layers.motion else None,
+            # The caption only for avisos that concern the place, like the
+            # Avisos cercanos sensors; the map still draws every one in view.
+            caption_radius_km=get_alert_radius_km(self._config_entry),
         )
         # One drawing for both: the frames in between that move the clouds
         # are only drawn when the MP4 gets to them.
