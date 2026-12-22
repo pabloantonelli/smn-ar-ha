@@ -131,6 +131,22 @@ def filter_alerts_in_view(
     return visible
 
 
+def nearby_alerts(
+    alerts: list[dict[str, Any]], latitude: float, longitude: float, radius_km: float | None
+) -> list[dict[str, Any]]:
+    """The alerts within `radius_km` of the point, nearest first (all of them, as given, without a radius)."""
+    if radius_km is None:
+        return alerts
+    from .alert_levels import distance_to_aviso_km
+
+    ranked = []
+    for alert in alerts:
+        found = distance_to_aviso_km(latitude, longitude, alert)
+        if found is not None and found[0] <= radius_km:
+            ranked.append((found[0], alert))
+    return [alert for _, alert in sorted(ranked, key=lambda item: item[0])]
+
+
 # The aviso zone, legible over any cloud color: a hatched tint inside, and
 # a red line between a white and a dark one (red alone vanishes over the
 # red/purple storm tops).
@@ -1023,6 +1039,7 @@ def render_radar_frames(
     headline: str | None = None,
     now: datetime | None = None,
     flow: Any | None = None,
+    caption_radius_km: float | None = None,
 ) -> list[Any]:
     """Draw every animation frame (oldest first): layers, then overlays on top.
 
@@ -1047,7 +1064,9 @@ def render_radar_frames(
     affected zone without its exact coordinate falling inside the drawn
     polygon, leaving the per-location list empty even when the map clearly
     shows an active alert nearby. The avisos are the current ones, drawn on
-    every frame.
+    every frame. The caption under the map is only for the ones within
+    `caption_radius_km` of the location (all visible ones without it): an
+    aviso at the edge of the map doesn't concern the place itself.
 
     `current_weather` (coordinator.data's) and `headline` (the Próxima
     lluvia sensor's title) go in the top banner, `hourly_rain` (chance of
@@ -1055,7 +1074,8 @@ def render_radar_frames(
     standalone.
     """
     return render_radar_animation(
-        layers, latitude, longitude, alerts, current_weather, hourly_rain, motion, headline, now, flow
+        layers, latitude, longitude, alerts, current_weather, hourly_rain, motion, headline, now, flow,
+        caption_radius_km=caption_radius_km,
     )[0]
 
 
@@ -1078,6 +1098,7 @@ def render_radar_animation(
     now: datetime | None = None,
     flow: Any | None = None,
     inbetweens: int = 0,
+    caption_radius_km: float | None = None,
 ) -> tuple[list[Any], dict[int, Callable[[], Iterator[Any]]]]:
     """(render_radar_frames' frames, `inbetweens` frames between frame i and i + 1, by i).
 
@@ -1247,11 +1268,12 @@ def render_radar_animation(
     alerts_layer = (
         alert_polygons_layer(size, visible_alerts, center_x, center_y) if visible_alerts else None
     )
+    caption_alerts = nearby_alerts(visible_alerts, latitude, longitude, caption_radius_km)
 
     def draw_panels(frame: Any, index: int) -> None:
         _draw_attribution(frame, OSM_ATTRIBUTION, bottom=timeline_height)
-        if visible_alerts:
-            _draw_alert_caption(frame, visible_alerts, bottom=timeline_height)
+        if caption_alerts:
+            _draw_alert_caption(frame, caption_alerts, bottom=timeline_height)
         panel_height = _draw_top_panel(frame, current_weather, headline, motion)
         # Always there, even without clouds: then the map has none of its colors.
         draw_storm_legend(frame, panel_height, [THIN_CLOUDS_LEGEND, *STORM_LEGEND])
