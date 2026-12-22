@@ -50,6 +50,7 @@ from .const import (
     NEXT_RAIN_HOURLY_MIN_PRECIPITATION,
     NEXT_RAIN_HOURLY_PROBABILITY,
     NEXT_RAIN_CURVE_CALIBRATION,
+    NEXT_RAIN_NEAR_MINUTES,
     NEXT_RAIN_PROBABILITY_THRESHOLD,
     NEXT_RAIN_RADAR_ODDS,
     NEXT_RAIN_REFINE_MIN_PRECIPITATION,
@@ -985,6 +986,9 @@ class SMNNextRainSensor(_SMNSensorBase):
                 "aeropuertos), y `probabilidad_hora` lo mismo sólo para la hora de inicio"
             ),
             "rain_expected": next_any is not None,
+            # Falling now or within NEXT_RAIN_NEAR_MINUTES: what a dashboard
+            # banner should show, without repeating the rule.
+            "cerca": next_any is not None and next_any["when"] <= now + timedelta(minutes=NEXT_RAIN_NEAR_MINUTES),
             "proxima_tormenta": next_storm["when"].isoformat() if next_storm else None,
             **next_rain_message(next_any, next_storm, now),
         }

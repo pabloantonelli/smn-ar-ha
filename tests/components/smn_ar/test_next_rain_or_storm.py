@@ -131,6 +131,7 @@ async def test_entity_attributes(hass, enable_custom_integrations, freezer) -> N
     assert state.attributes["tipo"] == "lluvia"
     assert state.attributes["fuente"] == "pronóstico"
     assert state.attributes["en_curso"] is False
+    assert state.attributes["cerca"] is False  # 4 h away
     assert state.attributes["probabilidad"] is None  # no Open-Meteo to measure it by
     assert "no una certeza" in state.attributes["criterio"]
     assert state.attributes["titulo"] == "Lluvia posible desde las 12:00"

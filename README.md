@@ -50,12 +50,19 @@ Cada ubicación crea cinco dispositivos:
 |---|---|
 | **Clima actual** | El clima (`weather`, con pronóstico diario del SMN y por hora de Open-Meteo), Temperatura, Sensación térmica, Humedad, Viento, Dirección del viento |
 | **Pronóstico** | **Resumen** (el pronóstico en palabras), **Próxima lluvia o tormenta**, **Chance de tormenta en 3 h**, **Chance de lluvia mañana**, Hoy, Mañana |
-| **Avisos cercanos** | Tormenta, Lluvia, Granizo, Viento, Nevada, Zonda, Cualquier aviso, Avisos en el país |
+| **Avisos cercanos** | Tormenta, Lluvia, Granizo, Viento, Nevada, Zonda, Cualquier aviso, Para tu ubicación, Avisos en el país |
 | **Alertas de la zona** | Altas temperaturas, Bajas temperaturas, Niebla, Polvo, Humo, Ceniza volcánica, Cualquier alerta |
 | **Mapas** | Radar, Avisos, Satélite y Satélite provincia (color e infrarrojo) |
 
 **Avisos cercanos** son los avisos a muy corto plazo del SMN: valen para
 ahora (1 a 2 horas) y se encienden si el aviso está dentro del radio.
+**Para tu ubicación** junta lo que afecta al lugar: se enciende con un
+aviso dentro del radio o con una alerta de la zona por algo que no tiene
+aviso con zona dibujada (calor, frío, niebla, humo, polvo, ceniza), y trae
+listos `titulo`, `detalle`, `color`, `icono` y `textos` para un cartel. El
+pronóstico del SMN para tu zona de tormenta, lluvia o viento queda en
+`pronostico_zona`. **Próxima lluvia** tiene `cerca`: llueve ahora o llega
+en menos de 2 horas.
 **Alertas de la zona** son las que el SMN pronostica para tu zona y se
 encienden durante la franja del día que corresponde (madrugada, mañana, tarde
 o noche). "Cualquier alerta" también incluye tormenta y lluvia, y es el

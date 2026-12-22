@@ -374,6 +374,8 @@ WIND_CARDINAL_DIRECTIONS: Final = [
 # % — minimum middle of SMN's rain_prob_range for a forecast period to count
 # (the top of the range is too optimistic: "10-30%" rarely rains).
 NEXT_RAIN_PROBABILITY_THRESHOLD: Final = 40
+# Próxima lluvia's `cerca`: already falling, or arriving within this many minutes.
+NEXT_RAIN_NEAR_MINUTES: Final = 120
 # Open-Meteo's hourly forecast (see OPEN_METEO_URL): an hour counts as rain
 # with this probability and amount. Checked against a year of METARs at 15
 # airports: rain within 3 h of an hour that passes comes ~64% of the time;
